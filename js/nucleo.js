@@ -3,7 +3,7 @@
    recordatorios) y seguimiento. Sin interfaz ni almacenamiento:
    todo se comprueba con pruebas/nucleo.test.js. */
 'use strict';
-var VERSION = '1.3.0';
+var VERSION = '1.4.1';
 
 /* ---------- Utilidades ---------- */
 var pad = function(n){ return String(n).padStart(2,'0'); };
@@ -84,6 +84,14 @@ var Nutricion = {
         }
       }
     }
+    // Ajuste acordado en la revisión semanal según la tendencia real
+    var ajuste = 0;
+    if (modo !== 'supervisado' && p.ajusteKcal) {
+      ajuste = p.ajusteKcal;
+      objetivo = objetivo + ajuste;
+      if (modo === 'bajar') objetivo = Math.max(Math.min(piso, get), objetivo);
+      deficit = Math.max(0, get - objetivo);
+    }
     var pesoMinSano = this.pesoParaImc(R.imcMin, p.estatura);
     if (p.pesoObjetivo < pesoMinSano) {
       avisos.push('El peso objetivo que indicaste queda por debajo de un IMC de 18,5 (unos '+fmtNum(pesoMinSano,1)+' kg para tu estatura). Te recomiendo revisarlo con un profesional.');
@@ -94,7 +102,7 @@ var Nutricion = {
     var grasa = Math.round(objetivo*R.grasaPct/9);
     var carbos = Math.max(0, Math.round((objetivo - proteina*4 - grasa*9)/4));
     return {tmb:tmb, factor:factor, get:get, imc:imc, piso:piso, modo:modo, deficit:deficit, objetivo:objetivo,
-            pesoRef:pesoRef, proteina:proteina, grasa:grasa, carbos:carbos, avisos:avisos, mantenimiento:mantenimiento, metaAlcanzada:metaAlcanzada};
+            pesoRef:pesoRef, proteina:proteina, grasa:grasa, carbos:carbos, avisos:avisos, mantenimiento:mantenimiento, metaAlcanzada:metaAlcanzada, ajuste:ajuste};
   }
 };
 
@@ -532,6 +540,14 @@ var Programador = {
           cuerpo:'Tu ventana de comida cierra ahora. Confirma en VITALIA el inicio de tu ayuno '+o.ayuno.nivel+'.', fecha:f2});
       }
     }
+    // Revisión semanal: el domingo a las 10:00 a. m.
+    for (var d3 = 0; d3 <= R.diasAdelante; d3++) {
+      var f3 = sumarDias(o.fecha, d3);
+      if (o.revision && fechaDeKey(f3).getDay() === 0 && !(o.revision.vistas || {})[f3]) {
+        var at3 = msDe(f3, '10:00');
+        if (at3 > o.ahoraMs + R.margenMs) out.push({at:at3, tipo:'revision', titulo:'Tu semana está lista', cuerpo:'Mira cómo te fue y elige tu foco para la semana que empieza.', fecha:f3});
+      }
+    }
     return out.sort(function(a,b){ return a.at - b.at; }).slice(0, R.maximo);
   }
 };
@@ -642,5 +658,220 @@ var Comer = {
       var n = ALIMENTOS[id].n.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
       return n.indexOf(q) !== -1;
     }).slice(0, 40);
+  }
+};
+
+
+/* =========================================================
+   1.4 · COACH SEMANAL
+   ========================================================= */
+var semanaDe = function(fecha){ var d = fechaDeKey(fecha).getDay(); return sumarDias(fecha, -((d + 6) % 7)); }; // lunes de esa semana
+
+var Coach = {
+  REGLAS: {diasAjuste:21, minPesajes:6, pausaAjusteDias:21, estancadoKgSem:0.1, rapidoPctSem:1, pasoKcal:100, maxRecorte:-300,
+           subeKcal:150, adherenciaMin:0.6, mantenerKgSem:0.25, diasAlerta:14, minPesajesAlerta:4},
+  /* Velocidad de cambio de la tendencia (kg por semana) en los últimos `dias`. */
+  ritmo: function(pesos, dias, minPesajes){
+    var serie = Tendencia.calcular(pesos); if (serie.length < 2) return null;
+    var ult = serie[serie.length-1], desde = sumarDias(ult.fecha, -dias);
+    if (pesos.filter(function(x){ return x.fecha > desde; }).length < minPesajes) return null;
+    var base = null;
+    for (var k = serie.length-1; k >= 0; k--) if (serie[k].fecha <= desde) { base = serie[k]; break; }
+    if (!base) return null;
+    var sem = diasEntre(base.fecha, ult.fecha)/7;
+    return {kgSem:(ult.tendencia - base.tendencia)/sem, tendencia:ult.tendencia, semanas:sem};
+  },
+  adherencia: function(dias){
+    var t = 0, h = 0; dias.forEach(function(d){ var r = resumenDia(d.items); t += r.total; h += r.hechas; });
+    return t ? h/t : null;
+  },
+  /* Propuesta de ajuste: pequeña, explicada y que la persona decide. */
+  ajustePlan: function(o){
+    // o: {perfil, plan, pesos, dias (7 anteriores), hoy}
+    var R = this.REGLAS, p = o.perfil, pl = o.plan;
+    if (!pl || pl.modo === 'supervisado' || pl.metaAlcanzada) return null;
+    if (p.ultimoAjuste && diasEntre(p.ultimoAjuste, o.hoy) < R.pausaAjusteDias) return null;
+    var r = this.ritmo(o.pesos, R.diasAjuste, R.minPesajes); if (!r) return null;
+    var pct = r.kgSem/r.tendencia*100;
+    if (pl.modo === 'bajar') {
+      if (pct < -R.rapidoPctSem) return {tipo:'subir', kcal:R.subeKcal, motivo:'rapido', kgSem:r.kgSem};
+      if (r.kgSem > -R.estancadoKgSem) {
+        var ad = this.adherencia(o.dias);
+        if (ad !== null && ad < R.adherenciaMin) return {tipo:'adherencia', kgSem:r.kgSem, adherencia:ad};
+        if ((p.ajusteKcal || 0) - R.pasoKcal < R.maxRecorte || pl.objetivo - R.pasoKcal < pl.piso) return {tipo:'actividad', kgSem:r.kgSem};
+        return {tipo:'bajar', kcal:-R.pasoKcal, motivo:'estancado', kgSem:r.kgSem};
+      }
+      return null;
+    }
+    if (r.kgSem > R.mantenerKgSem) return {tipo:'bajar', kcal:-R.pasoKcal, motivo:'sube_mantener', kgSem:r.kgSem};
+    if (r.kgSem < -R.mantenerKgSem) return {tipo:'subir', kcal:R.pasoKcal, motivo:'baja_mantener', kgSem:r.kgSem};
+    return null;
+  },
+  /* Vigilancia de seguridad: cuidar es parte del plan. */
+  alertas: function(o){
+    // o: {pesos, dias:[{fecha, items, diario, comidas}], objetivo, hoy}
+    var R = this.REGLAS, out = [];
+    var r = this.ritmo(o.pesos, R.diasAlerta, R.minPesajesAlerta);
+    if (r && r.kgSem/r.tendencia*100 < -R.rapidoPctSem) out.push({tipo:'rapido', kgSem:r.kgSem});
+    var ult = o.dias.filter(function(d){ var n = diasEntre(d.fecha, o.hoy); return n > 0 && n <= 7; });
+    var hambre = ult.filter(function(d){ return d.diario && d.diario.hambre === 'Mucha'; }).length;
+    var saltadas = 0, bajos = 0;
+    ult.forEach(function(d){
+      saltadas += d.items.filter(function(i){ return COMIDAS.indexOf(i.tipo) !== -1 && i.estado === 'no_realizada'; }).length;
+      if (o.objetivo && d.comidas && d.comidas.length >= 2 && Comer.delDia(d.comidas).kcal < 0.7*o.objetivo) bajos++;
+    });
+    if (hambre >= 3 && (saltadas >= 3 || bajos >= 3)) out.push({tipo:'restriccion', hambre:hambre, saltadas:saltadas, bajos:bajos});
+    if (ult.filter(function(d){ return d.diario && d.diario.animo === 'Bajo'; }).length >= 4) out.push({tipo:'animo'});
+    return out;
+  },
+  /* Resumen de los 7 días anteriores para la revisión del domingo. */
+  semana: function(o){
+    // o: {dias:[{fecha, items, comidas, diario}], ayunos, pesos, hoy}
+    var ult = o.dias.filter(function(d){ var n = diasEntre(d.fecha, o.hoy); return n > 0 && n <= 7; });
+    var porTipo = {}, tot = 0, hechas = 0;
+    ult.forEach(function(d){ d.items.forEach(function(i){
+      var t = porTipo[i.tipo] = porTipo[i.tipo] || {t:0, h:0}; t.t++; tot++;
+      if (i.estado === 'completada') { t.h++; hechas++; }
+    }); });
+    var mejor = null;
+    Object.keys(porTipo).forEach(function(k){ var x = porTipo[k]; if (x.t >= 3 && (!mejor || x.h/x.t > mejor.pct)) mejor = {tipo:k, pct:x.h/x.t, h:x.h, t:x.t}; });
+    var desde = sumarDias(o.hoy, -7);
+    var ayunos = (o.ayunos || []).filter(function(a){ return a.fecha >= desde && a.fecha < o.hoy && (a.estado === 'completado' || a.estado === 'roto'); });
+    var serie = Tendencia.calcular(o.pesos || []), cambioPeso = null;
+    if (serie.length >= 2) {
+      var ult2 = serie[serie.length-1], base = null;
+      for (var k = serie.length-1; k >= 0; k--) if (serie[k].fecha <= desde) { base = serie[k]; break; }
+      if (base) cambioPeso = ult2.tendencia - base.tendencia;
+    }
+    return {
+      dias:ult.length, actividades:tot, hechas:hechas, pct:tot ? hechas/tot : 0, mejor:mejor, porTipo:porTipo,
+      diasConComidas:ult.filter(function(d){ return d.comidas && d.comidas.length; }).length,
+      diasConDiario:ult.filter(function(d){ return d.diario && Object.keys(d.diario).some(function(k){ return d.diario[k]; }); }).length,
+      ayunosCompletos:ayunos.filter(function(a){ return a.estado === 'completado'; }).length, ayunos:ayunos.length,
+      cambioPeso:cambioPeso, pesajes:(o.pesos || []).filter(function(x){ return x.fecha >= desde; }).length
+    };
+  }
+};
+
+/* ---------- Retos de una semana (los elige la persona) ---------- */
+var Retos = {
+  DIAS: 7,
+  CATALOGO: {
+    agua:              {t:'Todos tus vasos de agua',        d:'Confirma todos los vasos de agua del día.',                         meta:5, necesita:'hidratacion'},
+    caminar:           {t:'Muévete cada día programado',    d:'Haz la caminata o el ejercicio que tienes en la agenda.',          meta:5, necesita:'movimiento'},
+    dormir:            {t:'A dormir a tu hora',             d:'Acuéstate a menos de 30 minutos de tu hora de dormir.',             meta:5, necesita:'descanso'},
+    proteina_desayuno: {t:'Proteína en el desayuno',        d:'Desayuna con unos 15 g de proteína o más: huevo, queso, kumis, yogur.', meta:5, necesita:'registro'},
+    sin_azucar:        {t:'Sin bebidas azucaradas',         d:'Ni gaseosa, ni jugo con azúcar, ni aguapanela en los días que registras.', meta:5, necesita:'registro'},
+    verduras:          {t:'Verduras al almuerzo y la cena', d:'Incluye al menos media mano de verduras en ambas comidas.',        meta:4, necesita:'registro'},
+    diario:            {t:'Un minuto de diario',            d:'Anota en el diario cómo te sentiste.',                              meta:5, necesita:null},
+    ayuno:             {t:'Completa tus ayunos',            d:'Termina el ayuno de tu nivel actual.',                              meta:5, necesita:'ayuno'}
+  },
+  AZUCARADAS: ['gaseosa', 'jugo_azucar', 'aguapanela'],
+  /* true: logrado · false: no logrado · null: no aplica ese día */
+  diaOk: function(id, d){
+    var items = d.items || [], comidas = d.comidas || [];
+    var de = function(tipos){ return items.filter(function(i){ return tipos.indexOf(i.tipo) !== -1; }); };
+    var reg = function(m){ return comidas.filter(function(c){ return c.momento === m; }); };
+    switch (id) {
+      case 'agua': { var a = de(['hidratacion']); return a.length ? a.every(function(i){ return i.estado === 'completada'; }) : null; }
+      case 'caminar': { var c = de(['caminata','ejercicio']); return c.length ? c.some(function(i){ return i.estado === 'completada'; }) : null; }
+      case 'dormir': { var z = de(['descanso']); if (!z.length) return null;
+        return z.some(function(i){ return i.estado === 'completada' && i.horaReal && Math.abs(ordenMin(i.horaReal) - ordenMin(i.horaProgramada)) <= 30; }); }
+      case 'proteina_desayuno': return reg('desayuno').some(function(c){ return Comer.totalRegistro(c).p >= 15; });
+      case 'sin_azucar': if (!comidas.length) return null;
+        return !comidas.some(function(c){ return (c.items || []).some(function(x){ return Retos.AZUCARADAS.indexOf(x.a) !== -1; }); });
+      case 'verduras': return ['almuerzo','cena'].every(function(m){ return reg(m).some(function(c){ return Comer.totalRegistro(c).v >= 0.5; }); });
+      case 'diario': return !!(d.diario && Object.keys(d.diario).some(function(k){ return d.diario[k]; }));
+      case 'ayuno': return (d.ayunos || []).some(function(x){ return x.estado === 'completado'; }) ? true : ((d.ayunos || []).length ? false : null);
+    }
+    return null;
+  },
+  nuevo: function(id, fecha){ return {id:id, inicio:fecha, fin:sumarDias(fecha, this.DIAS - 1), meta:this.CATALOGO[id].meta}; },
+  progreso: function(reto, porFecha, hoy){
+    var dias = [], logrados = 0;
+    for (var k = 0; k < this.DIAS; k++) {
+      var f = sumarDias(reto.inicio, k), d = porFecha[f], ok = d ? this.diaOk(reto.id, d) : (f < hoy ? false : null);
+      if (f === hoy && ok === false) ok = null; // hoy todavía puede lograrse
+      if (f > hoy) ok = undefined;
+      if (ok === true) logrados++;
+      dias.push({fecha:f, ok:ok});
+    }
+    return {dias:dias, logrados:logrados, meta:reto.meta, superado:logrados >= reto.meta, terminado:hoy > reto.fin};
+  },
+  /* Propone los retos donde hay más espacio para mejorar y que apliquen a tu agenda. */
+  sugeridos: function(o){
+    // o: {dias:[...7 anteriores], ayunoActivo, registra (bool), anterior (id)}
+    var self = this;
+    var aplica = function(id){ var n = self.CATALOGO[id].necesita;
+      if (n === 'registro') return o.registra; if (n === 'ayuno') return o.ayunoActivo;
+      if (n === null) return true;
+      return o.dias.some(function(d){ return self.diaOk(id, d) !== null; }); };
+    return Object.keys(this.CATALOGO).filter(aplica).filter(function(id){ return id !== o.anterior; }).map(function(id){
+      var vals = o.dias.map(function(d){ return self.diaOk(id, d); }).filter(function(v){ return v !== null; });
+      var tasa = vals.length ? vals.filter(Boolean).length/vals.length : 0.5;
+      return {id:id, tasa:tasa};
+    }).filter(function(x){ return x.tasa < 0.85; }).sort(function(a, b){ return a.tasa - b.tasa; }).slice(0, 3).map(function(x){ return x.id; });
+  }
+};
+
+/* ---------- Racha con comodines ----------
+   Un día cuenta si hiciste al menos el 60 % de lo programado. Cada semana
+   (de lunes a domingo) tienes un comodín: un mal día no borra la racha. */
+var Racha = {
+  UMBRAL: 0.6,
+  cumplido: function(items){ var r = resumenDia(items); return r.total ? r.hechas/r.total >= this.UMBRAL : null; },
+  calcular: function(dias, hoy, itemsHoy, inicio){
+    var porFecha = {}; dias.forEach(function(d){ porFecha[d.fecha] = d.items; });
+    var racha = 0, comodines = {}, f = sumarDias(hoy, -1);
+    while (!inicio || f >= inicio) {
+      var it = porFecha[f], c = it ? this.cumplido(it) : false;
+      if (c === null) { f = sumarDias(f, -1); continue; }      // día sin nada programado: no cuenta ni rompe
+      if (c) racha++;
+      else { var sem = semanaDe(f); if (!comodines[sem]) comodines[sem] = f; else break; }
+      f = sumarDias(f, -1);
+      if (diasEntre(f, hoy) > 400) break;
+    }
+    var hoyOk = this.cumplido(itemsHoy) === true;
+    return {dias:racha + (hoyOk ? 1 : 0), hoyCuenta:hoyOk, comodinDisponible:!comodines[semanaDe(hoy)], comodines:comodines};
+  }
+};
+
+/* ---------- Logros por hábitos, no por kilos ---------- */
+var Logros = {
+  CATALOGO: [
+    {id:'racha7',    t:'Una semana seguida',         d:'7 días de racha.',                                 ok:function(c){ return c.racha >= 7; }},
+    {id:'racha21',   t:'Tres semanas de constancia', d:'21 días de racha.',                                ok:function(c){ return c.racha >= 21; }},
+    {id:'racha60',   t:'Dos meses de hábito',        d:'60 días de racha.',                                ok:function(c){ return c.racha >= 60; }},
+    {id:'agua7',     t:'Semana bien hidratada',      d:'Todos los vasos de agua durante 7 días seguidos.', ok:function(c){ return c.aguaSeguidos >= 7; }},
+    {id:'comidas20', t:'Ojo de nutricionista',       d:'20 comidas registradas.',                          ok:function(c){ return c.comidasRegistradas >= 20; }},
+    {id:'ayuno10',   t:'10 ayunos completos',        d:'Completa 10 ayunos.',                              ok:function(c){ return c.ayunosCompletos >= 10; }},
+    {id:'reto1',     t:'Primer reto superado',       d:'Supera un reto de una semana.',                    ok:function(c){ return c.retosSuperados >= 1; }},
+    {id:'reto5',     t:'Coleccionista de retos',     d:'Supera 5 retos.',                                  ok:function(c){ return c.retosSuperados >= 5; }},
+    {id:'peso8',     t:'Seguimiento constante',      d:'Pésate al menos una vez por semana durante 8 semanas.', ok:function(c){ return c.semanasConPeso >= 8; }},
+    {id:'meta1',     t:'Primera meta lograda',       d:'Llega a tu primera meta de peso.',                 ok:function(c){ return c.metasLogradas >= 1; }}
+  ],
+  nuevos: function(ctx, ya){ return this.CATALOGO.filter(function(l){ return !ya[l.id] && l.ok(ctx); }).map(function(l){ return l.id; }); },
+  semanasConPeso: function(pesos, hoy){
+    var n = 0;
+    for (var k = 0; k < 52; k++) {
+      var fin = sumarDias(hoy, -7*k), ini = sumarDias(fin, -6);
+      if (pesos.some(function(x){ return x.fecha >= ini && x.fecha <= fin; })) n++; else break;
+    }
+    return n;
+  }
+};
+
+/* ---------- Anillo del día: comida, agua, movimiento y descanso ---------- */
+var Anillo = {
+  CATEGORIAS: {comida:['desayuno','almuerzo','cena','merienda'], agua:['hidratacion'], movimiento:['caminata','ejercicio'], descanso:['descanso']},
+  calcular: function(items){
+    var out = {}, self = this, t = 0, h = 0;
+    Object.keys(this.CATEGORIAS).forEach(function(k){
+      var it = items.filter(function(i){ return self.CATEGORIAS[k].indexOf(i.tipo) !== -1; });
+      var hh = it.filter(function(i){ return i.estado === 'completada'; }).length;
+      out[k] = {t:it.length, h:hh}; t += it.length; h += hh;
+    });
+    out.total = {t:t, h:h};
+    return out;
   }
 };

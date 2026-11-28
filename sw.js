@@ -1,6 +1,6 @@
-/* VITALIA 1.3 · Service Worker: funcionamiento sin conexión y acciones desde las notificaciones. */
-const CACHE = 'vitalia-1.3.0';
-const ARCHIVOS = ['./', './index.html', './css/estilos.css', './js/alimentos.js', './js/nucleo.js', './js/app.js',
+/* VITALIA 1.4.1 · Service Worker: funcionamiento sin conexión y acciones desde las notificaciones. */
+const CACHE = 'vitalia-1.4.1';
+const ARCHIVOS = ['./', './index.html', './css/estilos.css', './js/alimentos.js', './js/nucleo.js', './js/visual.js', './js/app.js',
   './manifest.webmanifest', './iconos/icono-192.png', './iconos/icono-512.png'];
 
 self.addEventListener('install', e => {

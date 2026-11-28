@@ -1,4 +1,4 @@
-# VITALIA 1.3
+# VITALIA 1.4.1
 
 Acompañamiento diario de hábitos saludables. Funciona como aplicación web instalable (PWA) y como app de Android (APK), con el mismo código: HTML, CSS y JavaScript propios, sin inteligencia artificial externa.
 
@@ -35,12 +35,13 @@ GitHub compila el APK por ti cada vez que subes cambios; no necesitas Android St
 index.html               Página principal
 css/estilos.css          Estilos (modo claro y oscuro)
 js/alimentos.js          Base de alimentos colombianos, platos típicos y propuestas
-js/nucleo.js             Motores: nutrición, agenda, ayuno, guía, recordatorios, programador de avisos, aprendizaje, tendencia
+js/visual.js             Íconos, ilustraciones, plato, animaciones y celebraciones
+js/nucleo.js             Motores: nutrición, agenda, ayuno, guía, comidas, metas, coach, retos, racha, logros, recordatorios, programador de avisos, aprendizaje, tendencia
 js/app.js                Interfaz, almacenamiento (IndexedDB), avisos y respaldo
 sw.js                    Service Worker: sin conexión y botones de las notificaciones
 manifest.webmanifest     Datos para instalar la app
 iconos/                  Íconos de la app
-pruebas/nucleo.test.js   90 pruebas del núcleo con casos de referencia
+pruebas/nucleo.test.js   117 pruebas del núcleo con casos de referencia
 construir_portable.py    Genera vitalia-portable.html a partir de los archivos anteriores
 package.json             Dependencias de la app Android (Capacitor)
 capacitor.config.json    Configuración de la app Android
@@ -83,10 +84,34 @@ Comprueban, entre otras cosas, la ecuación de Mifflin-St Jeor con casos calcula
 | Meta lograda | Cuando la tendencia de peso (no un solo pesaje) llega a la meta. Se proponen 4 semanas de mantenimiento |
 | Método de la mano | Por comida: mujer 1 palma de proteína, 1 puño de carbohidrato, 1 mano de verdura y 1 pulgar de grasa; hombre, el doble. Para bajar, 1 puño menos al día (2 en hombres) |
 | «¿Qué como ahora?» | Ajusta la porción del acompañante para acercarse a lo que falta; prefiere opciones con proteína suficiente, económicas y no repetidas en 3 días. Si falta menos de 150 kcal, no propone otra comida |
+| Racha | Día cumplido con 60 % o más de lo programado; un comodín por semana (lunes a domingo); los días sin nada programado no cuentan ni rompen |
+| Ajuste por tendencia | 21 días con al menos 6 pesajes. Estancada (menos de 0,1 kg/semana) con 60 % o más de adherencia: −100 kcal (máximo −300, nunca bajo el piso). Bajando más de 1 %/semana: +150 kcal. En mantenimiento: ±100 kcal si la tendencia se mueve más de 0,25 kg/semana. Pausa de 21 días entre ajustes |
+| Alertas | Baja de más de 1 %/semana en 14 días; 3 días o más con mucha hambre junto con 3 comidas saltadas o 3 días comiendo menos del 70 % de la meta; ánimo bajo 4 de 7 días. Cada una se puede cerrar por 7 días |
+| Retos | 7 días; se superan con 4 o 5 días logrados según el reto. Hoy nunca cuenta como fallido |
 | Día de VITALIA | De 4:00 a. m. a 4:00 a. m. |
 | Guía por comida | La meta del día se reparte entre las comidas programadas (desayuno 1; almuerzo 1,2; cena 1; merienda 0,5) |
 
 Todas las reglas están en `js/nucleo.js` (objetos `REGLAS`, `CONDICIONES`, `PESOS` y `PREDETERMINADO`) para revisarlas o ajustarlas.
+
+## Novedades de la 1.4.1: diseño e interacción
+
+- **Cordillera en la tarjeta «Ahora»:** el paisaje cambia con la hora (sol que sale, sol alto, luna y estrellas) y aparece con una animación suave al abrir la app.
+- **Íconos propios** para cada actividad, en la línea del día y en la barra de navegación. Al confirmar algo, su ícono se convierte en un visto y «salta».
+- **Reloj circular del ayuno** en la tarjeta principal.
+- **Tu plato:** al registrar una comida y en cada propuesta de «¿Qué como ahora?» ves cómo queda frente al plato ideal (mitad verduras, un cuarto proteína, un cuarto carbohidratos), con un consejo concreto.
+- **Animaciones con propósito:** el anillo y las barras crecen desde su valor anterior, las tarjetas cambian con una transición corta y los botones responden al tocarlos.
+- **Celebraciones** discretas (confeti y vibración corta) al ganar un logro, lograr una meta, superar un reto o completar un ayuno.
+- Todas las animaciones se desactivan si el teléfono tiene activada la opción de reducir movimiento.
+
+## Novedades de la 1.4: el coach semanal
+
+- **Anillo del día:** comida, agua, movimiento y descanso de un vistazo; tócalo para ver el detalle.
+- **Racha con comodines:** un día cuenta si haces al menos el 60 % de lo programado. Cada semana tienes un comodín, así que un mal día no borra la racha.
+- **Revisión semanal (domingo):** tu mejor hábito, el porcentaje de lo programado, la tendencia de peso, una propuesta de ajuste del plan si hace falta, y la elección de tu reto para la semana. Llega como aviso el domingo a las 10:00 a. m. en la app de Android.
+- **Ajuste del plan según tu tendencia:** si en 3 semanas la tendencia no se mueve y cumpliste tu agenda, propone 100 kcal menos (o más movimiento si ya estás en el mínimo). Si bajas más de 1 % por semana, propone 150 kcal más. Tú decides, y no vuelve a proponer cambios antes de 3 semanas.
+- **Vigilancia de seguridad:** avisos amables si bajas demasiado rápido, si hay mucha hambre junto con comidas saltadas, o si el ánimo está bajo varios días.
+- **Retos de una semana:** agua, movimiento, hora de dormir, proteína en el desayuno, sin bebidas azucaradas, verduras, diario o ayunos. VITALIA propone los tres donde tienes más espacio para mejorar.
+- **Logros por hábitos, no por kilos**, visibles en Progreso.
 
 ## Novedades de la 1.3
 

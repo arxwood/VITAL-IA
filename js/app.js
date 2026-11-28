@@ -1,4 +1,4 @@
-/* VITALIA 1.3 · Aplicación (interfaz, almacenamiento y avisos). Usa js/nucleo.js. */
+/* VITALIA 1.4.1 · Aplicación (interfaz, almacenamiento y avisos). Usa js/nucleo.js. */
 'use strict';
 
 /* =========================================================
@@ -139,7 +139,7 @@ var Nativo = {
         var it = S.dia.items.find(function(i){ return i.id === ex.instId; }) || S.dia.items.find(function(i){ return i.plantillaId === ex.plantillaId; });
         if (it) { await accionExterna(it.id, c.accion); continue; }
       }
-      if (!S.onboarding) { S.tab = 'hoy'; render(); }
+      if (!S.onboarding) { S.tab = ex.tipo === 'revision' ? 'semana' : 'hoy'; render(); }
     }
   },
   reprogramar: function(){
@@ -150,7 +150,7 @@ var Nativo = {
   _reprogramar: async function(){
     var LN = this.plugin('LocalNotifications');
     var firma = JSON.stringify([S.prefs, S.dia.fecha, S.dia.items.map(function(i){ return [i.id, i.estado, i.horaActual]; }),
-      S.plantillas, S.ayuno, (S.ayunos || []).slice(-3), this.permiso, this.exactas]);
+      S.plantillas, S.ayuno, (S.ayunos || []).slice(-3), S.revisiones, this.permiso, this.exactas]);
     if (firma === this.firma) return;
     this.firma = firma;
     try {
@@ -158,7 +158,8 @@ var Nativo = {
       if (pend.notifications && pend.notifications.length) await LN.cancel({notifications:pend.notifications.map(function(n){ return {id:n.id}; })});
       this.programados = 0;
       if (!S.prefs.notificaciones || this.permiso !== 'granted') return;
-      var plan = Programador.planificar({fecha:S.dia.fecha, items:S.dia.items, plantillas:S.plantillas, ahoraMs:Date.now(), prefs:S.prefs, ayuno:S.ayuno, ayunos:S.ayunos});
+      var plan = Programador.planificar({fecha:S.dia.fecha, items:S.dia.items, plantillas:S.plantillas, ahoraMs:Date.now(), prefs:S.prefs, ayuno:S.ayuno, ayunos:S.ayunos,
+        revision:S.perfil && S.perfil.creado <= sumarDias(S.dia.fecha, -6) ? {vistas:S.revisiones} : null});
       if (!plan.length) return;
       var exacta = this.exactas === 'granted';
       await LN.schedule({notifications:plan.map(function(n, k){
@@ -184,8 +185,12 @@ var S = {
   confirmarBorrado:false, recienCreado:false, reloj:null, diarioAbierto:false,
   importPendiente:null, descargas:null, avisoPermiso:null,
   ayuno:{activo:false}, ayunos:[], ayunoFlujo:null, ayunoAccion:null, ayunoSnooze:0, confirmarPausa:false,
-  comidas:[], recientesProp:[], hoja:null, ultimaPropuesta:{}, metaEditar:false, metaNueva:false
+  comidas:[], recientesProp:[], hoja:null, ultimaPropuesta:{}, metaEditar:false, metaNueva:false,
+  comidasDias:{}, reto:null, retosHist:[], retoTerminado:null, eligiendoReto:false, logros:{}, logroNuevo:null,
+  revisiones:{}, revisionPendiente:false, racha:null, alertas:[], anilloDetalle:false, contadorComidas:0,
+  heroClave:null, recienHecho:null, celebrar:false, celebradas:{}, primerHero:true, rachaPrev:null
 };
+function yaCelebrado(clave){ if (S.celebradas[clave]) return true; S.celebradas[clave] = 1; Store.set('celebradas', S.celebradas); S.celebrar = true; return false; }
 function msHoy(hhmm){ return msDe(S.dia ? S.dia.fecha : diaKey(), hhmm); }
 function estadoAyuno(){
   var e = Ayuno.estado(S.ayuno, S.ayunos, Date.now(), diaKey(), ahoraDia());
@@ -239,16 +244,18 @@ async function prepararDia(){
   S.dia = {fecha:hoy, items:items};
   await Store.set('ultimoDia', hoy);
 
-  S.historial = []; S.diarios = [];
-  for (var d = 1; d <= 28; d++) {
+  S.historial = []; S.diarios = []; S.comidasDias = {};
+  for (var d = 1; d <= 60; d++) {
     var f = sumarDias(hoy, -d);
     var it = await Store.get('dia:'+f); if (it) S.historial.push({fecha:f, items:it});
     if (d <= 14) { var di = await Store.get('diario:'+f); if (di) S.diarios.push({fecha:f, d:di}); }
+    if (d <= 8) S.comidasDias[f] = await Store.get('comidas:'+f) || [];
   }
   S.diario = await Store.get('diario:'+hoy) || {};
   S.comidas = await Store.get('comidas:'+hoy) || [];
   S.recientesProp = [];
-  for (var r = 1; r <= 3; r++) { var cs = await Store.get('comidas:'+sumarDias(hoy, -r)) || []; cs.forEach(function(c){ if (c.origen) S.recientesProp.push(c.origen); }); }
+  for (var r = 1; r <= 3; r++) { (S.comidasDias[sumarDias(hoy, -r)] || []).forEach(function(c){ if (c.origen) S.recientesProp.push(c.origen); }); }
+  if (S.contadorComidas === 0) { var nC = S.comidas.length; Object.keys(S.comidasDias).forEach(function(k){ nC += S.comidasDias[k].length; }); if (nC) { S.contadorComidas = nC; Store.set('contadorComidas', nC); } }
   calcularSugerencias();
   await tick(false);
 }
@@ -366,6 +373,7 @@ async function accion(id, a, opciones){
   await registrar(i, de, a, 'usuario');
   await guardarDia();
   S.abierto = null; S.posponerDe = null; S.horaDe = null;
+  if (a === 'completada') { S.recienHecho = i.id; vibrar(12); } else vibrar(8);
   // Comer termina el ayuno: confirmar una comida es confirmar que se rompió.
   var extra = '', antesAy = null, sa = Ayuno.enCurso(S.ayunos);
   if (sa && COMIDAS.indexOf(i.tipo) !== -1 && (a === 'completada' || a === 'en_curso')) {
@@ -373,6 +381,7 @@ async function accion(id, a, opciones){
     if (Ayuno.cerrar(sa, msHoy(a === 'completada' ? i.horaReal : i.inicio))) {
       await guardarAyunos();
       extra = ' Ayuno de '+fmtDur(sa.fin - sa.inicio)+(sa.estado === 'completado' ? ', completo.' : '.');
+      if (sa.estado === 'completado') S.celebrar = true;
     } else antesAy = null;
   }
   mostrarToast(mensajeTras(i, a)+extra, antes, antesAy);
@@ -420,11 +429,6 @@ function bannerHTML(){
   if (Store.persistente) return '';
   return '<p class="aviso">Este navegador no permite guardar datos aquí, así que lo que registres se perderá al cerrar la página. Prueba en otro navegador o fuera del modo privado.</p>';
 }
-function cabeceraHTML(){
-  var f = new Date().toLocaleDateString('es-CO', {weekday:'long', day:'numeric', month:'long'});
-  var nom = S.perfil.nombre ? ', '+esc(S.perfil.nombre) : '';
-  return '<header class="cab"><p class="hola">'+saludo()+nom+'</p><p class="fecha">'+esc(f)+'</p></header>';
-}
 function accionesHTML(i, ctx){
   var t = tipo(i);
   if (S.posponerDe === i.id) {
@@ -466,7 +470,7 @@ function heroHTML(){
         '<h1 class="q">'+esc(pregunta(i))+'</h1>'+guiaHTML(i)+accionesHTML(i, 'hero');
     if (pend.length > 1) c += '<p class="mas">Tienes '+(pend.length-1)+(pend.length === 2 ? ' actividad más' : ' actividades más')+' por confirmar más abajo, en tu día.</p>';
   } else if (ayunoEnHero()) {
-    c = ayunoCuerpo(estadoAyuno());
+    c = ayunoCuerpo(estadoAyuno(), true);
   } else {
     var sig = items.find(function(i){ return i.estado === 'programada' || i.estado === 'pospuesta'; });
     if (sig) {
@@ -480,7 +484,11 @@ function heroHTML(){
       c = '<h1 class="q">Tu día está libre.</h1><p class="sig">Agrega actividades en Agenda y aparecerán aquí.</p>';
     }
   }
-  return '<section class="ahora" data-momento="'+momento()+'">'+c+'</section>';
+  var clave = (enCurso ? 'c'+enCurso.id : pend.length ? 'p'+pend[pend.length-1].id+(S.posponerDe || S.horaDe ? 'x' : '') : ayunoEnHero() ? 'a'+estadoAyuno().modo : 't'+items.length);
+  var entra = S.heroClave !== null && S.heroClave !== clave; S.heroClave = clave;
+  var aparece = S.primerHero; S.primerHero = false;
+  return '<section class="ahora" data-momento="'+momento()+'">'+paisajeSVG(momento()).replace('class="paisaje"', 'class="paisaje'+(aparece ? ' aparece' : '')+'"')+
+    '<div class="contenido'+(entra ? ' entra' : '')+'">'+c+'</div></section>';
 }
 function guiaHTML(i){
   var rompe = !!Ayuno.enCurso(S.ayunos);
@@ -498,7 +506,13 @@ function ultimaComidaHoy(){
   S.dia.items.forEach(function(i){ if (COMIDAS.indexOf(i.tipo) !== -1 && i.estado === 'completada' && i.horaReal && (!h || ordenMin(i.horaReal) > ordenMin(h))) h = i.horaReal; });
   return h && ahoraDia() - ordenMin(h) <= 240 && ordenMin(h) <= ahoraDia() ? h : null;
 }
-function ayunoCuerpo(e){
+function relojAyuno(se, p){
+  return '<div class="reloj-ayuno" role="progressbar" aria-label="Avance del ayuno" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+Math.round(p.pct*100)+'">'+
+    '<svg viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="52" class="pista"/>'+
+    '<circle cx="60" cy="60" r="52" pathLength="100" class="lleno" transform="rotate(-90 60 60)" '+Anim.trazo('ayuno-reloj', p.pct*100, true)+'/></svg>'+
+    '<div class="centro"><b>'+fmtDur(p.transcurrido)+'</b><span>de '+se.objetivoH+' h</span></div></div>';
+}
+function ayunoCuerpo(e, enHero){
   var niv = S.ayuno.nivel, A = S.ayunoAccion, out = '';
   var guia = Ayuno.guia(e), g = guia ? '<p class="guia">'+esc(guia)+'</p>' : '';
   var seg = '<p class="nota-seg">'+esc(Ayuno.SEGURIDAD)+'</p>';
@@ -518,8 +532,9 @@ function ayunoCuerpo(e){
     var se = e.sesion, p = e.prog, listo = e.modo === 'listo';
     var ayer = diaKey(new Date(se.inicio)) !== diaKey() ? ' de ayer' : '';
     out = '<p class="meta">Ayuno '+se.nivel+', desde las '+fmtHora(hhmmDeMs(se.inicio))+ayer+'</p>'+
-      '<h2 class="q">'+(listo ? 'Tu ventana está abierta.' : 'Llevas '+fmtDur(p.transcurrido)+'.')+'</h2>'+
-      '<div class="barra-ayuno" role="progressbar" aria-label="Avance del ayuno" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+Math.round(p.pct*100)+'"><i style="width:'+(p.pct*100).toFixed(1)+'%"></i></div>'+
+      (enHero ? '<h2 class="q">'+(listo ? 'Tu ventana está abierta.' : 'Ayuno en curso.')+'</h2>'+relojAyuno(se, p)
+              : '<h2 class="q">'+(listo ? 'Tu ventana está abierta.' : 'Llevas '+fmtDur(p.transcurrido)+'.')+'</h2>'+
+                '<div class="barra-ayuno" role="progressbar" aria-label="Avance del ayuno" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+Math.round(p.pct*100)+'"><i '+Anim.ancho('ayuno-barra', p.pct*100)+'></i></div>')+
       '<p class="sig">'+(listo ? frase('Llevas '+fmtDur(p.transcurrido)+' de ayuno; tu meta eran '+se.objetivoH+' h')
                               : frase('Termina a las '+fmtHora(hhmmDeMs(p.finPrevisto))+'; faltan '+fmtDur(p.restante)))+'</p>'+g;
     if (A === 'hora-fin') out += horaInput('¿A qué hora comiste?', 'ayuno-hora-fin');
@@ -595,7 +610,7 @@ function diaHTML(){
     var fin = FINALES.has(i.estado);
     var abierto = S.abierto === i.id && !fin;
     var horaVis = (i.estado === 'completada' && i.horaReal) ? i.horaReal : i.horaActual;
-    return '<li class="fila e-'+i.estado+'"><span class="hora">'+fmtHora(horaVis)+'</span><span class="punto" aria-hidden="true"></span><div>'+
+    return '<li class="fila e-'+i.estado+(S.recienHecho === i.id ? ' pop' : '')+'"><span class="hora">'+fmtHora(horaVis)+'</span><span class="punto" aria-hidden="true">'+icono(i.estado === 'completada' ? 'check' : i.tipo)+'</span><div>'+
       '<button class="fila-btn" data-a="abrir" data-id="'+i.id+'" aria-expanded="'+abierto+'"'+(fin ? ' disabled' : '')+'>'+
       '<span class="nombre">'+esc(i.nombre)+'</span><span class="estado">'+estadoTexto(i)+'</span></button>'+
       (abierto ? accionesHTML(i, 'fila') : '')+'</div></li>';
@@ -685,9 +700,9 @@ function progresoHTML(){
   var diarios = S.diarios.slice(0, 5);
   return '<h1 class="titulo">Tu progreso</h1>'+
     '<section class="bloque" style="margin-top:12px"><h3>Peso</h3>'+
-    (ult ? '<p class="cifra">'+fmtNum(ult.tendencia,1)+' kg</p><p class="ayuda">Tendencia actual. '+txtCambio+'</p>' : '<p class="ayuda">Registra tu peso para empezar a ver tu tendencia.</p>')+
+    (ult ? '<p class="cifra">'+fmtNum(ult.tendencia,1)+' kg</p><p class="ayuda">Tendencia actual. '+txtCambio+'</p>' : '<div class="vacio">'+icono('balanza')+'<p class="ayuda">Registra tu peso para empezar a ver tu tendencia.</p></div>')+
     (S.perfil.meta && S.perfil.meta.estado === 'activa' ? '<p class="ayuda" style="margin-top:10px">Meta actual: '+fmtNum(S.perfil.meta.peso,1)+' kg. Llevas '+Math.round(Metas.progreso(S.perfil.meta, ult ? ult.tendencia : S.perfil.peso)*100)+' % del camino.</p>'+
-      '<div class="barra"><i style="width:'+(Metas.progreso(S.perfil.meta, ult ? ult.tendencia : S.perfil.peso)*100).toFixed(0)+'%"></i></div>' : '')+
+      '<div class="barra"><i '+Anim.ancho('meta-prog', Metas.progreso(S.perfil.meta, ult ? ult.tendencia : S.perfil.peso)*100)+'></i></div>' : '')+
     graficaPeso(serie)+
     '<div class="campo" style="margin-top:16px"><label for="nuevo-peso">Peso de hoy (kg)</label>'+
     '<input id="nuevo-peso" inputmode="decimal" autocomplete="off" placeholder="'+fmtNum(S.perfil.peso,1)+'"></div>'+
@@ -695,7 +710,8 @@ function progresoHTML(){
     '<p class="error" id="peso-error" role="alert"></p>'+
     '<button class="btn btn-primary btn-wide" data-a="peso-guardar">Guardar peso</button></section>'+
     ayunosProgresoHTML()+
-    '<section class="bloque"><h3>Hábitos de la semana</h3>'+semanaHTML()+'</section>'+
+    '<section class="bloque"><h3>Hábitos de la semana</h3>'+semanaHTML()+(S.perfil.creado <= sumarDias(S.dia.fecha, -6) ? '<button class="btn btn-ghost btn-wide" style="margin-top:12px" data-a="tab" data-tab="semana">Ver el resumen de la semana</button>' : '')+'</section>'+
+    logrosHTML()+
     '<section class="bloque"><h3>Diario</h3>'+
     (diarios.length ? '<ul class="registro-diario">'+diarios.map(function(x){
       var partes = ESCALAS.filter(function(e){ return x.d[e.k]; }).map(function(e){ return e.k === 'animo' ? 'ánimo '+x.d[e.k].toLowerCase() : e.k === 'energia' ? 'energía '+x.d[e.k].toLowerCase() : e.k === 'hambre' ? 'hambre '+x.d[e.k].toLowerCase() : 'dormiste '+x.d[e.k].toLowerCase(); });
@@ -722,6 +738,7 @@ function planHTML(){
       ? 'Unas '+fmtNum(Math.round(r.deficit))+' kcal menos que tu gasto estimado de '+fmtNum(getR)+' kcal. Un ritmo moderado, pensado para sostenerse.'
       : (r.mantenimiento ? 'Igual a tu gasto estimado: estás en tu fase de mantenimiento.' : 'Igual a tu gasto estimado: la idea es mantener tu peso.');
     out += '<div class="meta-kcal"><span class="num">'+fmtNum(r.objetivo)+'</span><span class="u">kcal al día</span></div><p>'+sub+'</p>';
+    if (r.ajuste) out += '<p class="ayuda">Incluye un ajuste de '+(r.ajuste > 0 ? '+' : '−')+Math.abs(r.ajuste)+' kcal acordado en tu revisión semanal, según tu tendencia. <button class="btn-text" data-a="ajuste-reset">Quitar el ajuste</button></p>';
     var kcal = [r.proteina*4, r.grasa*9, r.carbos*4], tot = kcal[0]+kcal[1]+kcal[2] || 1;
     var filas = [['Proteína', r.proteina, kcal[0]], ['Grasas', r.grasa, kcal[1]], ['Carbohidratos', r.carbos, kcal[2]]];
     out += '<ul class="macros">'+filas.map(function(f){
@@ -945,8 +962,8 @@ function comidaHTML(){
   var t = consumidoHoy(), pl = planActual();
   if (conMetas() && modoComida() === 'calorias') {
     var pctK = Math.min(1, t.kcal/pl.objetivo), pctP = Math.min(1, t.p/pl.proteina);
-    out += '<div class="medidor"><div class="fila-m"><span>Calorías</span><b>'+fmtNum(Math.round(t.kcal/10)*10)+' de '+fmtNum(pl.objetivo)+'</b></div><div class="barra"><i style="width:'+(pctK*100).toFixed(0)+'%"></i></div></div>'+
-           '<div class="medidor"><div class="fila-m"><span>Proteína</span><b>'+Math.round(t.p)+' de '+pl.proteina+' g</b></div><div class="barra"><i style="width:'+(pctP*100).toFixed(0)+'%"></i></div></div>';
+    out += '<div class="medidor"><div class="fila-m"><span>Calorías</span><b>'+fmtNum(Math.round(t.kcal/10)*10)+' de '+fmtNum(pl.objetivo)+'</b></div><div class="barra"><i '+Anim.ancho('kcal', pctK*100)+'></i></div></div>'+
+           '<div class="medidor"><div class="fila-m"><span>Proteína</span><b>'+Math.round(t.p)+' de '+pl.proteina+' g</b></div><div class="barra"><i '+Anim.ancho('prot', pctP*100)+'></i></div></div>';
     if (!S.comidas.length) out += '<p class="ayuda">Anota lo que comes y te diré cuánto te falta para cada comida.</p>';
   } else if (conMetas() && modoComida() === 'mano') {
     var nComidas = Math.max(1, S.dia.items.filter(function(i){ return ['desayuno','almuerzo','cena'].indexOf(i.tipo) !== -1; }).length);
@@ -957,7 +974,7 @@ function comidaHTML(){
       return '<div class="mano-chip"><span>'+et[k][0]+'</span><b>'+fraccion(Math.round(lleva[k]*2)/2)+' de '+fraccion(obj[k])+'</b><small>'+et[k][1]+'</small></div>';
     }).join('')+'</div>';
   } else {
-    out += '<p class="ayuda">Arma tus platos así: la mitad verduras, un cuarto proteína y un cuarto de arroz, papa, yuca, plátano o arepa.</p>';
+    out += '<div class="plato-guia">'+platoSVG(PLATO_IDEAL, 96)+'<div><p class="ayuda" style="margin:0 0 6px">Arma tus platos así:</p>'+leyendaPlato()+'</div></div>';
   }
   out += '<div class="pie" style="margin-top:14px"><button class="btn btn-primary solo" data-a="sugerir">¿Qué como ahora?</button></div>';
   if (puedeContar()) {
@@ -1011,7 +1028,7 @@ function hojaHTML(){
   }
   if (h.modo === 'armar') {
     return '<h2 class="hoja-t" id="hoja-titulo">'+esc(h.nombre || 'Mi plato')+'</h2>'+cerrar+
-      (h.items.length ? '<ul class="lista-plato">'+h.items.map(function(x, k){
+      (h.items.length ? platoRegistroHTML(h.items)+'<ul class="lista-plato">'+h.items.map(function(x, k){
         return '<li><span>'+esc(Comer.porcion(x.a, x.n))+'</span><div class="paso-n">'+
           '<button data-a="hoja-n" data-i="'+k+'" data-d="-1" aria-label="Menos">−</button><button data-a="hoja-n" data-i="'+k+'" data-d="1" aria-label="Más">+</button></div></li>'; }).join('')+'</ul>'+lineaTotales(h.items)
         : '<p class="ayuda">Busca y toca cada alimento que comiste.</p>')+
@@ -1038,13 +1055,18 @@ function hojaHTML(){
       : frase('Para '+esteMomento(h.momento)+' te quedan unas '+fmtNum(meta.kcal)+' kcal y '+meta.proteina+' g de proteína'))+'</p>';
     S.hoja.opciones = r.opciones;
     return out+'<div class="propuestas">'+r.opciones.map(function(o, k){
-      return '<article class="propuesta"><h3>'+esc(o.n)+(o.costo === 'bajo' ? ' <span class="etiqueta">Económico</span>' : '')+'</h3><ul>'+
+      return '<article class="propuesta">'+platoSVG(partesPlato(Comer.aMano(o.t)), 64)+'<h3>'+esc(o.n)+(o.costo === 'bajo' ? ' <span class="etiqueta">Económico</span>' : '')+'</h3><ul>'+
         o.items.map(function(x){ return '<li>'+esc(Comer.porcion(x.a, x.n))+'</li>'; }).join('')+'</ul>'+
         (conMetas() && modoComida() === 'calorias' ? '<p class="ayuda">Unas '+fmtNum(Math.round(o.t.kcal/10)*10)+' kcal y '+Math.round(o.t.p)+' g de proteína.</p>' : '')+
         '<div class="btn-row"><button class="btn btn-ghost" data-a="prop-elegir" data-k="'+k+'">Voy a comer esto</button>'+
         (puedeContar() ? '<button class="btn btn-primary" data-a="prop-comida" data-k="'+k+'">Ya me lo comí</button>' : '')+'</div></article>'; }).join('')+'</div>';
   }
   return '';
+}
+function platoRegistroHTML(items){
+  var pt = partesPlato(Comer.aMano(Comer.totales(items)));
+  if (!pt) return '';
+  return '<div class="plato-guia">'+platoSVG(pt, 92)+'<div><p class="consejo-plato">'+esc(consejoPlato(pt))+'</p>'+leyendaPlato()+'</div></div>';
 }
 function resultadosHTML(q, excl){
   return Comer.buscar(q, excl).slice(0, q ? 30 : 12).map(function(id){
@@ -1058,6 +1080,7 @@ async function registrarComida(r){
   var reg = Object.assign({id:uid(), hora:(it && it.horaReal) || desdeOrden(ahoraDia()), instId:it ? it.id : null}, r);
   if (it && !r.instId && it.estado !== 'completada') reg.instId = it.id;
   S.comidas.push(reg); await guardarComidas();
+  S.contadorComidas = (S.contadorComidas || 0) + 1; Store.set('contadorComidas', S.contadorComidas);
   var t = Comer.totalRegistro(reg);
   mostrarToast(frase('Anotado: '+minuscula(reg.nombre)+(conMetas() ? ', unas '+fmtNum(Math.round(t.kcal/10)*10)+' kcal' : '')));
   return reg;
@@ -1071,8 +1094,9 @@ function aplicaMeta(d){
 function metaTarjetaHTML(){
   var p = S.perfil, m = p && p.meta; if (!m) return '';
   var pl = planActual(), hoy = S.dia.fecha;
-  var card = function(sub, txt, botones){ return '<section class="sugerencia celebra" aria-label="Tu meta"><p class="sub">'+sub+'</p><p>'+txt+'</p><div class="acciones">'+botones+'</div></section>'; };
+  var card = function(sub, txt, botones){ return '<section class="sugerencia celebra" aria-label="Tu meta"><p class="sub">'+icono('medalla')+sub+'</p><p>'+txt+'</p><div class="acciones">'+botones+'</div></section>'; };
   if (m.estado === 'activa' && pl.metaAlcanzada) {
+    yaCelebrado('meta-'+m.desde+'-'+m.peso);
     var esFinal = m.peso <= p.pesoObjetivo + 0.01;
     return card(esFinal ? 'Llegaste a tu meta' : 'Primera meta lograda',
       (esFinal ? '¡Llegaste a '+fmtNum(m.peso,1)+' kg, tu meta final! Ahora lo importante es mantenerlo: VITALIA ajusta tu plan para eso.'
@@ -1103,7 +1127,7 @@ function metaPlanHTML(){
     var estado = m.estado === 'mantenimiento' ? 'Fase de mantenimiento hasta el '+esc(fechaDeKey(m.mantenerHasta).toLocaleDateString('es-CO',{day:'numeric',month:'long'}))+'.'
                : m.estado === 'final' ? 'Meta final lograda: ahora el objetivo es mantenerla.' : 'Llevas '+Math.round(pr*100)+' % del camino.';
     out += '<p><b>'+(m.estado === 'final' ? 'Mantener ' : 'Meta actual: ')+fmtNum(m.peso,1)+' kg</b>. Meta final: '+fmtNum(p.pesoObjetivo,1)+' kg.</p>'+
-      '<div class="barra" style="margin:8px 0"><i style="width:'+(m.estado === 'activa' ? pr*100 : 100).toFixed(0)+'%"></i></div><p class="ayuda">'+estado+'</p>'+
+      '<div class="barra" style="margin:8px 0"><i '+Anim.ancho('meta-plan', m.estado === 'activa' ? pr*100 : 100)+'></i></div><p class="ayuda">'+estado+'</p>'+
       '<div class="links"><button class="btn-text" data-a="meta-editar">Cambiar mi meta</button></div>';
   }
   if (S.metaEditar) {
@@ -1129,6 +1153,182 @@ function comidaPlanHTML(){
     '<p class="nota">Los valores de los alimentos son aproximados, basados en tablas de composición como la del ICBF.</p></section>';
 }
 async function guardarPerfil(){ await Store.set('perfil', S.perfil); }
+
+/* =========================================================
+   1.4 · COACH SEMANAL: anillo, racha, alertas, revisión, retos y logros
+   ========================================================= */
+var NOMBRE_TIPO = {desayuno:'el desayuno', almuerzo:'el almuerzo', cena:'la cena', merienda:'la merienda', hidratacion:'el agua', caminata:'la caminata', ejercicio:'el ejercicio', descanso:'la hora de dormir', personal:'tus actividades'};
+function domingoDe(f){ return sumarDias(f, -fechaDeKey(f).getDay()); }
+function diaCompleto(f){
+  if (f === S.dia.fecha) return {fecha:f, items:S.dia.items, comidas:S.comidas, diario:S.diario, ayunos:S.ayunos.filter(function(a){ return a.fecha === f; })};
+  var h = S.historial.find(function(d){ return d.fecha === f; });
+  var di = S.diarios.find(function(d){ return d.fecha === f; });
+  return {fecha:f, items:h ? h.items : [], comidas:S.comidasDias[f] || [], diario:di ? di.d : {}, ayunos:S.ayunos.filter(function(a){ return a.fecha === f; })};
+}
+function semanaDias(){ var out = []; for (var k = 1; k <= 7; k++) out.push(diaCompleto(sumarDias(S.dia.fecha, -k))); return out; }
+function calcularCoach(){
+  if (!S.perfil || !S.dia) return;
+  var hoy = S.dia.fecha, pl = planActual();
+  S.racha = Racha.calcular(S.historial, hoy, S.dia.items, S.perfil.creado);
+  S.alertas = Coach.alertas({pesos:S.pesos, dias:semanaDias(), objetivo:conMetas() ? pl.objetivo : null, hoy:hoy})
+    .filter(function(a){ var d = S.descartadas['alerta-'+a.tipo]; return !d || diasEntre(d, hoy) >= 7; });
+  // Reto: al terminar su semana se archiva
+  if (S.reto && Retos.progreso(S.reto, porFechaReto(), hoy).terminado) {
+    var pr = Retos.progreso(S.reto, porFechaReto(), hoy);
+    S.retosHist.push({id:S.reto.id, inicio:S.reto.inicio, logrados:pr.logrados, meta:pr.meta, superado:pr.superado});
+    S.retoTerminado = S.retosHist[S.retosHist.length-1]; S.reto = null;
+    Store.set('reto', null); Store.set('retosHist', S.retosHist);
+  }
+  // Logros
+  var agua = 0;
+  for (var k = 0; k < 60; k++) { var dd = diaCompleto(sumarDias(hoy, -k)), ok = Retos.diaOk('agua', dd); if (ok === true) agua++; else if (k > 0 || ok === false) break; }
+  var ctx = {racha:S.racha.dias, aguaSeguidos:agua, comidasRegistradas:S.contadorComidas || 0,
+    ayunosCompletos:S.ayunos.filter(function(a){ return a.estado === 'completado'; }).length,
+    retosSuperados:S.retosHist.filter(function(r){ return r.superado; }).length,
+    semanasConPeso:Logros.semanasConPeso(S.pesos, hoy), metasLogradas:S.perfil.metasLogradas || 0};
+  var nuevos = Logros.nuevos(ctx, S.logros);
+  if (nuevos.length) { nuevos.forEach(function(id){ S.logros[id] = hoy; }); Store.set('logros', S.logros); S.logroNuevo = nuevos[nuevos.length-1]; S.celebrar = true; }
+  // Revisión semanal: del domingo al martes, si ya hay una semana de uso
+  var dom = domingoDe(hoy);
+  S.revisionPendiente = diasEntre(dom, hoy) <= 2 && !S.revisiones[dom] && S.perfil.creado <= sumarDias(dom, -6);
+}
+function porFechaReto(){
+  var m = {}; if (!S.reto) return m;
+  for (var k = 0; k < Retos.DIAS; k++) { var f = sumarDias(S.reto.inicio, k); if (f <= S.dia.fecha) m[f] = diaCompleto(f); }
+  return m;
+}
+
+/* ---------- Cabecera con anillo y racha ---------- */
+var COLORES_ANILLO = {comida:'var(--accent)', agua:'var(--c-agua)', movimiento:'var(--c-mov)', descanso:'var(--c-descanso)'};
+var NOMBRES_ANILLO = {comida:'Comida', agua:'Agua', movimiento:'Movimiento', descanso:'Descanso'};
+function arco(cx, cy, r, a0, a1){
+  var p = function(a){ var rad = (a - 90)*Math.PI/180; return (cx + r*Math.cos(rad)).toFixed(2)+' '+(cy + r*Math.sin(rad)).toFixed(2); };
+  return 'M'+p(a0)+' A'+r+' '+r+' 0 '+(a1 - a0 > 180 ? 1 : 0)+' 1 '+p(a1);
+}
+function anilloSVG(a){
+  var cats = Object.keys(COLORES_ANILLO), g = '';
+  cats.forEach(function(k, i){
+    var a0 = i*90 + 5, a1 = a0 + 80, c = a[k];
+    g += '<path d="'+arco(32, 32, 25, a0, a1)+'" class="pista"/>';
+    if (c.t) g += '<path d="'+arco(32, 32, 25, a0, a1)+'" pathLength="100" stroke="'+COLORES_ANILLO[k]+'" class="lleno" '+Anim.trazo('anillo-'+k, c.h/c.t*100, true)+'/>';
+  });
+  var pct = a.total.t ? Math.round(a.total.h/a.total.t*100) : 0;
+  return '<svg viewBox="0 0 64 64" width="64" height="64" aria-hidden="true">'+g+'<text x="32" y="37" text-anchor="middle">'+pct+'%</text></svg>';
+}
+function cabeceraHTML(){
+  var f = new Date(msDe(S.dia.fecha, '12:00')).toLocaleDateString('es-CO', {weekday:'long', day:'numeric', month:'long'});
+  var nom = S.perfil.nombre ? ', '+esc(S.perfil.nombre) : '';
+  var a = Anillo.calcular(S.dia.items), r = S.racha || {dias:0, comodinDisponible:true};
+  var sube = S.rachaPrev !== null && r.dias > S.rachaPrev; S.rachaPrev = r.dias;
+  var racha = r.dias > 0 ? '<p class="racha'+(sube ? ' sube' : '')+'">'+icono('llama', 'llama')+'<b>'+r.dias+(r.dias === 1 ? ' día' : ' días')+'</b> de racha'+(r.comodinDisponible ? '<span class="comodin">comodín disponible</span>' : '')+'</p>'
+                         : '<p class="racha">Cumple hoy el 60 % de tu día para empezar una racha.</p>';
+  var out = '<header class="cab cab-coach"><div><p class="hola">'+saludo()+nom+'</p><p class="fecha">'+esc(f)+'</p>'+racha+'</div>'+
+    '<button class="anillo" data-a="anillo" aria-expanded="'+!!S.anilloDetalle+'" aria-label="Resumen de tu día: '+(a.total.t ? Math.round(a.total.h/a.total.t*100) : 0)+' % hecho">'+anilloSVG(a)+'</button></header>';
+  if (S.anilloDetalle) out += '<ul class="anillo-detalle">'+Object.keys(COLORES_ANILLO).map(function(k){
+    return '<li><i style="background:'+COLORES_ANILLO[k]+'"></i>'+NOMBRES_ANILLO[k]+'<b>'+(a[k].t ? a[k].h+' de '+a[k].t : 'nada hoy')+'</b></li>'; }).join('')+'</ul>';
+  return out;
+}
+
+/* ---------- Tarjetas del coach (una a la vez) ---------- */
+function tarjeta(clase, sub, texto, botones){ return '<section class="sugerencia '+clase+'" aria-label="'+esc(sub)+'"><p class="sub">'+icono(clase === 'alerta' ? 'corazon' : clase === 'celebra' ? 'medalla' : 'progreso')+sub+'</p><p>'+texto+'</p><div class="acciones">'+botones+'</div></section>'; }
+function coachTarjetaHTML(){
+  var al = (S.alertas || [])[0];
+  if (al) {
+    if (al.tipo === 'rapido') return tarjeta('alerta', 'Para cuidarte', 'Estás bajando más rápido de lo recomendado: unos '+fmtNum(Math.abs(al.kgSem),1)+' kg por semana. Bajar tan rápido suele quitar músculo y traer más hambre y cansancio. Te propongo subir tu meta 150 kcal.',
+      '<button class="btn btn-main" data-a="ajuste-aplicar" data-kcal="150" data-motivo="rapido">Sí, subir 150 kcal</button><div class="links"><button class="btn-text" data-a="alerta-descartar" data-id="rapido">Ahora no</button></div>');
+    if (al.tipo === 'restriccion') return tarjeta('alerta', 'Para cuidarte', 'Esta semana anotaste mucha hambre varios días y te saltaste comidas. Comer muy poco suele terminar en más hambre y en dejar el plan. Hoy intenta no saltarte comidas y que cada una tenga proteína. Si esto se repite, vale la pena hablarlo con un profesional.',
+      '<button class="btn btn-main" data-a="sugerir">Ver qué comer</button><div class="links"><button class="btn-text" data-a="alerta-descartar" data-id="restriccion">Entendido</button></div>');
+    if (al.tipo === 'animo') return tarjeta('alerta', 'Para cuidarte', 'Varios días de esta semana anotaste el ánimo bajo. Si te sientes así casi todos los días, vale la pena hablarlo con alguien de confianza o con un profesional de tu EPS. Cuidar tu ánimo también es parte de cuidar tu salud.',
+      '<button class="btn btn-main" data-a="alerta-descartar" data-id="animo">Gracias</button>');
+  }
+  var mt = metaTarjetaHTML(); if (mt) return mt;
+  if (S.revisionPendiente) return tarjeta('', 'Tu semana está lista', 'Mira cómo te fue, revisa tu plan y elige tu foco para la semana que empieza.',
+    '<button class="btn btn-main" data-a="tab" data-tab="semana">Ver mi semana</button>');
+  if (S.retoTerminado) {
+    var rt = S.retoTerminado, c = Retos.CATALOGO[rt.id];
+    return tarjeta('', 'Terminó tu reto', rt.superado ? '¡Superaste «'+esc(c.t)+'»: '+rt.logrados+' de 7 días!' : frase('«'+esc(c.t)+'»: lograste '+rt.logrados+' de '+rt.meta+' días. Cada día que lo hiciste cuenta'),
+      '<button class="btn btn-main" data-a="reto-elegir-abrir">Elegir otro reto</button><div class="links"><button class="btn-text" data-a="reto-terminado-ok">Ahora no</button></div>');
+  }
+  if (S.logroNuevo) {
+    var l = Logros.CATALOGO.find(function(x){ return x.id === S.logroNuevo; });
+    return tarjeta('celebra', 'Nuevo logro', '<b>'+esc(l.t)+'</b>. '+esc(l.d), '<button class="btn btn-main" data-a="logro-ok">¡Bien!</button>');
+  }
+  return sugerenciaHTML();
+}
+function puntosReto(pr){
+  return '<ol class="puntos" aria-label="Días del reto">'+pr.dias.map(function(d){
+    var est = d.ok === true ? 'si' : d.ok === false ? 'no' : d.ok === null ? 'hoy' : 'falta';
+    var nombre = DIAS_LARGOS[fechaDeKey(d.fecha).getDay()];
+    return '<li class="p-'+est+'" title="'+nombre+'"><span>'+DIAS_CORTOS[fechaDeKey(d.fecha).getDay()]+'</span></li>'; }).join('')+'</ol>';
+}
+function retoHTML(){
+  if (S.eligiendoReto) return retoEleccionHTML(true);
+  if (!S.reto) return '';
+  var c = Retos.CATALOGO[S.reto.id], pr = Retos.progreso(S.reto, porFechaReto(), S.dia.fecha);
+  if (pr.superado) yaCelebrado('reto-'+S.reto.inicio);
+  return '<section class="reto-card" aria-label="Reto de la semana"><p class="sub">'+icono('llama')+'Reto de la semana</p><h2 class="q">'+esc(c.t)+'</h2>'+puntosReto(pr)+
+    '<p class="ayuda">'+(pr.superado ? '¡Superado! Llevas '+pr.logrados+' días.' : 'Llevas '+pr.logrados+' de '+pr.meta+' días. '+esc(c.d))+'</p></section>';
+}
+function retoEleccionHTML(conCierre){
+  var sug = Retos.sugeridos({dias:semanaDias(), ayunoActivo:S.ayuno.activo, registra:puedeContar() && S.contadorComidas > 0,
+    anterior:S.retosHist.length ? S.retosHist[S.retosHist.length-1].id : null});
+  if (!sug.length) sug = ['diario'];
+  return '<section class="reto-card"><p class="sub">Elige tu reto de la semana</p><p class="ayuda" style="margin:0 0 12px">Uno solo, durante 7 días. Los elegí donde tienes más espacio para mejorar.</p>'+
+    '<div class="opciones-hoja">'+sug.map(function(id){ var c = Retos.CATALOGO[id];
+      return '<button class="opcion-grande" data-a="reto-elegir" data-id="'+id+'"><b>'+esc(c.t)+'</b><span>'+esc(c.d)+' Meta: '+c.meta+' de 7 días.</span></button>'; }).join('')+'</div>'+
+    (conCierre ? '<div class="links"><button class="btn-text" data-a="reto-cancelar">Esta semana sin reto</button></div>' : '')+'</section>';
+}
+
+/* ---------- Vista «Tu semana» ---------- */
+function ajusteHTML(aj, pl){
+  if (!aj) return '';
+  var t, bot = '';
+  var nuevo = function(k){ return fmtNum(pl.objetivo + k); };
+  if (aj.tipo === 'bajar' && aj.motivo === 'estancado') { t = 'En las últimas 3 semanas tu tendencia casi no se movió y cumpliste bien tu agenda. Es normal: el cuerpo se adapta. Te propongo bajar tu meta 100 kcal, de '+fmtNum(pl.objetivo)+' a '+nuevo(-100)+' kcal.';
+    bot = '<button class="btn btn-main" data-a="ajuste-aplicar" data-kcal="-100" data-motivo="estancado">Bajar 100 kcal</button><div class="links"><button class="btn-text" data-a="ajuste-actividad">Prefiero moverme más</button><button class="btn-text" data-a="ajuste-no">Dejarlo igual</button></div>'; }
+  else if (aj.tipo === 'bajar') { t = 'En tu fase de mantenimiento la tendencia está subiendo unos '+fmtNum(aj.kgSem,1)+' kg por semana. Te propongo bajar tu meta 100 kcal, a '+nuevo(-100)+' kcal.';
+    bot = '<button class="btn btn-main" data-a="ajuste-aplicar" data-kcal="-100" data-motivo="'+aj.motivo+'">Bajar 100 kcal</button><div class="links"><button class="btn-text" data-a="ajuste-no">Dejarlo igual</button></div>'; }
+  else if (aj.tipo === 'subir') { t = aj.motivo === 'rapido' ? 'Estás bajando más de 1 % de tu peso por semana. Para cuidar tu músculo y tu energía, te propongo subir tu meta 150 kcal, a '+nuevo(150)+' kcal.'
+      : 'En tu fase de mantenimiento la tendencia está bajando. Te propongo subir tu meta 100 kcal, a '+nuevo(100)+' kcal.';
+    bot = '<button class="btn btn-main" data-a="ajuste-aplicar" data-kcal="'+aj.kcal+'" data-motivo="'+aj.motivo+'">Subir '+aj.kcal+' kcal</button><div class="links"><button class="btn-text" data-a="ajuste-no">Dejarlo igual</button></div>'; }
+  else if (aj.tipo === 'adherencia') t = 'Tu tendencia está estable, pero esta semana hiciste el '+Math.round(aj.adherencia*100)+' % de lo programado. Antes de comer menos, vale la pena cumplir el plan que ya tienes: el reto de abajo puede ayudarte.';
+  else if (aj.tipo === 'actividad') { t = 'Tu tendencia está estable y ya estás en el mínimo de calorías que VITALIA usa sin supervisión. En vez de comer menos, suma movimiento: 15 minutos más de caminata al día.';
+    bot = '<button class="btn btn-main" data-a="ajuste-actividad">Sumar 15 minutos de caminata</button>'; }
+  return '<section class="sugerencia" aria-label="Tu plan"><p class="sub">Tu plan</p><p>'+t+'</p>'+(bot ? '<div class="acciones">'+bot+'</div>' : '')+'</section>';
+}
+function semanaVistaHTML(){
+  var hoy = S.dia.fecha, dias = semanaDias(), pl = planActual();
+  var sem = Coach.semana({dias:dias, ayunos:S.ayunos, pesos:S.pesos, hoy:hoy});
+  var desde = sumarDias(hoy, -7), hasta = sumarDias(hoy, -1);
+  var fc = function(f){ return esc(fechaDeKey(f).toLocaleDateString('es-CO', {day:'numeric', month:'long'})); };
+  var aj = Coach.ajustePlan({perfil:S.perfil, plan:pl, pesos:S.pesos, dias:dias, hoy:hoy});
+  var destacado = sem.mejor ? 'Tu mejor hábito fue '+NOMBRE_TIPO[sem.mejor.tipo]+': '+sem.mejor.h+' de '+sem.mejor.t+' veces.' : 'Empezaste a construir tu rutina.';
+  var cifra = function(v, l){ return '<div class="cifra-box"><b>'+v+'</b><span>'+l+'</span></div>'; };
+  var out = '<h1 class="titulo">Tu semana</h1><p class="intro">Del '+fc(desde)+' al '+fc(hasta)+'.</p>'+
+    '<section class="destacado"><p>'+esc(destacado)+'</p></section>'+
+    '<div class="cifras">'+cifra(Math.round(sem.pct*100)+' %', 'de lo programado')+cifra(S.racha.dias, S.racha.dias === 1 ? 'día de racha' : 'días de racha')+
+      (puedeContar() ? cifra(sem.diasConComidas, 'días con comidas anotadas') : cifra(sem.diasConDiario, 'días con diario'))+
+      (S.ayuno.activo || sem.ayunos ? cifra(sem.ayunosCompletos+' de '+sem.ayunos, 'ayunos completos') :
+       cifra(sem.cambioPeso === null ? '—' : Math.abs(sem.cambioPeso) < 0.05 ? 'Estable' : (sem.cambioPeso > 0 ? '+' : '−')+fmtNum(Math.abs(sem.cambioPeso),1)+' kg', 'tendencia de peso'))+'</div>'+
+    (sem.pesajes < 2 ? '<p class="ayuda">Pésate al menos dos veces por semana para que VITALIA pueda revisar tu plan con tu tendencia.</p>' : '')+
+    ajusteHTML(aj, pl)+
+    (S.reto ? retoHTML() : retoEleccionHTML(false))+
+    '<button class="btn btn-primary btn-wide" data-a="semana-listo">Listo</button>';
+  return out;
+}
+function logrosHTML(){
+  return '<section class="bloque"><h3>Logros</h3><ul class="logros">'+Logros.CATALOGO.map(function(l){
+    var ok = !!S.logros[l.id];
+    return '<li class="'+(ok ? 'ganado' : '')+'"><b>'+esc(l.t)+'</b><span>'+(ok ? 'Logrado el '+esc(fechaDeKey(S.logros[l.id]).toLocaleDateString('es-CO', {day:'numeric', month:'short'})) : esc(l.d))+'</span></li>'; }).join('')+'</ul></section>';
+}
+async function aplicarAjuste(kcal, motivo){
+  var antes = planActual().objetivo;
+  S.perfil.ajusteKcal = (S.perfil.ajusteKcal || 0) + kcal;
+  S.perfil.ultimoAjuste = S.dia.fecha;
+  S.perfil.ajustes = (S.perfil.ajustes || []).concat([{fecha:S.dia.fecha, kcal:kcal, motivo:motivo}]);
+  await guardarPerfil();
+  mostrarToast('Listo: tu meta pasa de '+fmtNum(antes)+' a '+fmtNum(planActual().objetivo)+' kcal.');
+}
 
 /* ---------- Evaluación inicial ---------- */
 function datosIniciales(){
@@ -1207,7 +1407,9 @@ function pasosActivos(){
 function onboardingHTML(){
   var ob = S.onboarding, lista = pasosActivos(), clave = lista[ob.paso], P = PASOS[clave];
   var ultimo = ob.paso === lista.length - 1;
-  return '<p class="paso">Paso '+(ob.paso+1)+' de '+lista.length+'</p><div class="progreso" aria-hidden="true"><i style="width:'+((ob.paso+1)/lista.length*100)+'%"></i></div>'+
+  var bienvenida = (ob.paso === 0 && !ob.edicion) ? '<div class="bienvenida ahora" data-momento="'+momento()+'">'+paisajeSVG(momento()).replace('class="paisaje"', 'class="paisaje aparece"')+
+    '<div class="contenido"><p class="marca">'+icono('plan')+'VITALIA</p><p>Tu acompañante para comer mejor, moverte más y sostenerlo en el tiempo.</p></div></div>' : '';
+  return bienvenida+'<p class="paso">Paso '+(ob.paso+1)+' de '+lista.length+'</p><div class="progreso" aria-hidden="true"><i style="width:'+((ob.paso+1)/lista.length*100)+'%"></i></div>'+
     '<h1 class="titulo">'+P.t+'</h1><p class="intro">'+P.i+'</p>'+P.html()+
     '<p class="error" role="alert">'+esc(ob.error || '')+'</p>'+
     '<div class="pie">'+(ob.paso > 0 ? '<button class="btn btn-ghost" data-a="ob-atras">Atrás</button>' : (ob.edicion ? '<button class="btn btn-ghost" data-a="ob-cancelar">Cancelar</button>' : ''))+
@@ -1289,15 +1491,17 @@ async function confirmarImportacion(){
    ========================================================= */
 function navHTML(){
   var t = [['hoy','Hoy'],['agenda','Agenda'],['progreso','Progreso'],['plan','Plan'],['perfil','Perfil']];
-  var actual = S.tab === 'ayuno' ? 'plan' : S.tab;
-  return '<div class="in">'+t.map(function(x){ return '<button data-a="tab" data-tab="'+x[0]+'"'+(actual === x[0] ? ' aria-current="page"' : '')+'>'+x[1]+'</button>'; }).join('')+'</div>';
+  var actual = S.tab === 'ayuno' ? 'plan' : S.tab === 'semana' ? 'progreso' : S.tab;
+  return '<div class="in">'+t.map(function(x){ return '<button data-a="tab" data-tab="'+x[0]+'"'+(actual === x[0] ? ' aria-current="page"' : '')+'>'+icono(x[0])+'<span>'+x[1]+'</span></button>'; }).join('')+'</div>';
 }
 function render(){
   var app = $('#app'), nav = $('#nav');
-  if (S.onboarding) { nav.hidden = true; app.innerHTML = bannerHTML()+onboardingHTML(); renderToast(); return; }
+  if (S.onboarding) { nav.hidden = true; app.innerHTML = bannerHTML()+onboardingHTML(); renderToast(); Anim.aplicar(); return; }
   nav.hidden = false; nav.innerHTML = navHTML();
   var v = '';
-  if (S.tab === 'hoy') v = cabeceraHTML()+heroHTML()+ayunoTarjetaHTML()+(metaTarjetaHTML() || sugerenciaHTML())+comidaHTML()+diaHTML()+diarioHTML();
+  if (S.tab === 'hoy' || S.tab === 'progreso' || S.tab === 'semana') calcularCoach();
+  if (S.tab === 'hoy') v = cabeceraHTML()+heroHTML()+ayunoTarjetaHTML()+coachTarjetaHTML()+retoHTML()+comidaHTML()+diaHTML()+diarioHTML();
+  else if (S.tab === 'semana') v = semanaVistaHTML();
   else if (S.tab === 'ayuno') v = ayunoVistaHTML();
   else if (S.tab === 'plan') v = planHTML();
   else if (S.tab === 'agenda') v = agendaHTML();
@@ -1306,6 +1510,9 @@ function render(){
   app.innerHTML = bannerHTML()+v;
   renderHoja();
   renderToast();
+  Anim.aplicar();
+  S.recienHecho = null;
+  if (S.celebrar) { S.celebrar = false; celebrar(); }
   Nativo.reprogramar();
 }
 async function guardarDiario(){ await Store.set('diario:'+S.dia.fecha, S.diario); }
@@ -1320,7 +1527,7 @@ document.addEventListener('click', async function(e){
       if (b.dataset.tab === 'agenda') S.edicion = JSON.parse(JSON.stringify(S.plantillas));
       if (b.dataset.tab !== 'plan') S.recienCreado = false;
       S.tab = b.dataset.tab; S.abierto = S.posponerDe = S.horaDe = null; S.importPendiente = null;
-      S.ayunoAccion = null; S.confirmarPausa = false; S.hoja = null; S.metaEditar = false; if (b.dataset.tab === 'ayuno' && !S.ayuno.activo) S.ayunoFlujo = null;
+      S.ayunoAccion = null; S.confirmarPausa = false; S.hoja = null; S.metaEditar = false; S.eligiendoReto = false; if (b.dataset.tab === 'ayuno' && !S.ayuno.activo) S.ayunoFlujo = null;
       render(); window.scrollTo(0,0); break;
     case 'abrir': S.abierto = S.abierto === id ? null : id; S.posponerDe = S.horaDe = null; render(); break;
     case 'hacer': await accion(id, b.dataset.e); break;
@@ -1378,6 +1585,7 @@ document.addEventListener('click', async function(e){
       }
       var antesC = JSON.stringify(S.ayunos);
       Ayuno.cerrar(sc, fin); await guardarAyunos(); S.ayunoAccion = null;
+      if (sc.estado === 'completado') S.celebrar = true;
       mostrarToast(sc.estado === 'completado' ? frase('Ayuno completo: '+fmtDur(sc.fin - sc.inicio)+'. Buen trabajo')
                                               : 'Ayuno de '+fmtDur(sc.fin - sc.inicio)+'. Anotado; mañana lo intentamos de nuevo.', null, antesC);
       render(); break;
@@ -1455,6 +1663,36 @@ document.addEventListener('click', async function(e){
       mostrarToast('Cambios guardados.'); render(); break;
     }
     case 'exportar': await exportar(); break;
+    case 'anillo': S.anilloDetalle = !S.anilloDetalle; render(); break;
+    case 'alerta-descartar': S.descartadas['alerta-'+id] = S.dia.fecha; await Store.set('descartadas', S.descartadas); render(); break;
+    case 'ajuste-aplicar':
+      await aplicarAjuste(Number(b.dataset.kcal), b.dataset.motivo);
+      if (b.dataset.motivo === 'rapido') { S.descartadas['alerta-rapido'] = S.dia.fecha; await Store.set('descartadas', S.descartadas); }
+      render(); break;
+    case 'ajuste-no': S.perfil.ultimoAjuste = S.dia.fecha; await guardarPerfil(); mostrarToast('Tu plan sigue igual. Lo revisamos de nuevo en 3 semanas.'); render(); break;
+    case 'ajuste-actividad': {
+      S.perfil.ultimoAjuste = S.dia.fecha; await guardarPerfil();
+      var cam = S.plantillas.find(function(x){ return x.tipo === 'caminata'; });
+      if (cam) { var mins = (cam.nombre.match(/(\d+)/) || [0, 20])[1]; cam.nombre = 'Caminata de '+(Number(mins) + 15)+' minutos'; await Store.set('plantillas', S.plantillas);
+        S.dia.items = Agenda.sincronizar(S.dia.items, S.plantillas, S.dia.fecha, ahoraDia() - 30); await guardarDia(); mostrarToast(frase('Listo: tu caminata ahora es de '+(Number(mins) + 15)+' minutos')); }
+      else { S.plantillas.push({id:uid(), tipo:'caminata', nombre:'Caminata de 15 minutos', hora:'18:00', dias:TODOS_LOS_DIAS.slice()}); await Store.set('plantillas', S.plantillas);
+        S.dia.items = Agenda.sincronizar(S.dia.items, S.plantillas, S.dia.fecha, ahoraDia() - 30); await guardarDia(); mostrarToast('Listo: agregué una caminata de 15 minutos a las 6:00 p. m. Puedes moverla en Agenda.'); }
+      render(); break;
+    }
+    case 'ajuste-reset': S.perfil.ajusteKcal = 0; await guardarPerfil(); mostrarToast('Quitado el ajuste.'); render(); break;
+    case 'reto-elegir': {
+      S.reto = Retos.nuevo(id, S.dia.fecha); await Store.set('reto', S.reto);
+      S.eligiendoReto = false; S.retoTerminado = null;
+      mostrarToast(frase('Reto elegido: '+Retos.CATALOGO[id].t.toLowerCase()+'. Empieza hoy')); render(); break;
+    }
+    case 'reto-elegir-abrir': S.retoTerminado = null; S.eligiendoReto = true; render(); break;
+    case 'reto-cancelar': S.eligiendoReto = false; render(); break;
+    case 'reto-terminado-ok': S.retoTerminado = null; render(); break;
+    case 'logro-ok': S.logroNuevo = null; render(); break;
+    case 'semana-listo': {
+      var dom = domingoDe(S.dia.fecha); S.revisiones[dom] = S.dia.fecha; await Store.set('revisiones', S.revisiones);
+      S.tab = 'hoy'; render(); window.scrollTo(0,0); break;
+    }
     case 'sugerir': abrirHoja({modo:'sugerir', momento:b.dataset.m || momentoActual()}); render(); break;
     case 'anotar': abrirHoja({modo:'menu'}); render(); break;
     case 'hoja-cerrar': S.hoja = null; render(); break;
@@ -1511,15 +1749,17 @@ document.addEventListener('click', async function(e){
       S.perfil.meta = Metas.nueva(tendenciaActual(), Number(b.dataset.peso), S.dia.fecha); S.metaEditar = false; await guardarPerfil();
       mostrarToast(frase('Tu meta ahora es '+fmtNum(S.perfil.meta.peso,1)+' kg')); render(); break;
     case 'meta-mantener':
+      if (planActual().metaAlcanzada) S.perfil.metasLogradas = (S.perfil.metasLogradas || 0) + 1;
       S.perfil.meta.estado = 'mantenimiento'; S.perfil.meta.mantenerHasta = sumarDias(S.dia.fecha, Metas.MANTENER_DIAS); await guardarPerfil();
       mostrarToast('Fase de mantenimiento: 4 semanas comiendo lo que gastas.'); render(); break;
     case 'meta-siguiente': {
+      if (planActual().metaAlcanzada) S.perfil.metasLogradas = (S.perfil.metasLogradas || 0) + 1;
       var sg = Metas.opciones(tendenciaActual(), S.perfil.pesoObjetivo, S.perfil.estatura)[0];
       if (sg) { S.perfil.meta = Metas.nueva(tendenciaActual(), sg.peso, S.dia.fecha); mostrarToast(frase('Siguiente meta: '+fmtNum(sg.peso,1)+' kg')); }
       else { S.perfil.meta.estado = 'final'; mostrarToast('Llegaste a tu meta final.'); }
       await guardarPerfil(); render(); break;
     }
-    case 'meta-final': S.perfil.meta.estado = 'final'; await guardarPerfil(); mostrarToast('Ahora el objetivo es mantener tu peso.'); render(); break;
+    case 'meta-final': if (planActual().metaAlcanzada) S.perfil.metasLogradas = (S.perfil.metasLogradas || 0) + 1; S.perfil.meta.estado = 'final'; await guardarPerfil(); mostrarToast('Ahora el objetivo es mantener tu peso.'); render(); break;
     case 'meta-info-ok': S.descartadas.metaInfo = true; S.metaNueva = false; await Store.set('descartadas', S.descartadas); render(); break;
     case 'nativo-exactas': await Nativo.pedirExactas(); render(); break;
     case 'importar': { var f = document.getElementById('archivo-importar'); if (f) f.click(); break; }
@@ -1530,7 +1770,7 @@ document.addEventListener('click', async function(e){
       await Store.borrarTodo();
       if (Nativo.activo) { try { var pn = await Nativo.plugin('LocalNotifications').getPending(); if (pn.notifications.length) await Nativo.plugin('LocalNotifications').cancel({notifications:pn.notifications.map(function(n){ return {id:n.id}; })}); } catch (e) {} Nativo.firma = null; }
       Object.assign(S, {perfil:null, plantillas:[], pesos:[], dia:null, historial:[], diarios:[], diario:{}, sugerencias:[], descartadas:{},
-        prefs:Object.assign({}, Recordatorios.PREDETERMINADO), tab:'hoy', ayuno:{activo:false}, ayunos:[], ayunoFlujo:null, comidas:[], hoja:null, ultimaPropuesta:{}, metaNueva:false, totalEventos:0, confirmarBorrado:false,
+        prefs:Object.assign({}, Recordatorios.PREDETERMINADO), tab:'hoy', ayuno:{activo:false}, ayunos:[], ayunoFlujo:null, comidas:[], hoja:null, ultimaPropuesta:{}, metaNueva:false, comidasDias:{}, reto:null, retosHist:[], retoTerminado:null, logros:{}, logroNuevo:null, revisiones:{}, contadorComidas:0, totalEventos:0, confirmarBorrado:false,
         onboarding:{paso:0, datos:datosIniciales()}});
       ocultarToast(); render(); window.scrollTo(0,0); break;
   }
@@ -1597,6 +1837,12 @@ async function cargar(){
   S.prefs = Object.assign({}, Recordatorios.PREDETERMINADO, await Store.get('prefs') || {});
   S.descartadas = await Store.get('descartadas') || {};
   S.ayuno = await Store.get('ayuno') || {activo:false};
+  S.reto = await Store.get('reto') || null;
+  S.retosHist = await Store.get('retosHist') || [];
+  S.logros = await Store.get('logros') || {};
+  S.revisiones = await Store.get('revisiones') || {};
+  S.contadorComidas = await Store.get('contadorComidas') || 0;
+  S.celebradas = await Store.get('celebradas') || {};
   S.ayunos = await Store.get('ayunos') || [];
   S.totalEventos = await Store.contarEventos();
   if (!S.perfil) { S.onboarding = {paso:0, datos:datosIniciales()}; return; }

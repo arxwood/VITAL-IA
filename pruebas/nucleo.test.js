@@ -4,7 +4,7 @@ const fs = require('fs'), path = require('path'), vm = require('vm');
 const ctx = vm.createContext({console, Set, Map, Math, Date, Number, String, Object, Array, isNaN, parseFloat});
 vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'js', 'alimentos.js'), 'utf8'), ctx);
 vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'js', 'nucleo.js'), 'utf8'), ctx);
-const {Nutricion, Agenda, Recordatorios, Aprendizaje, Tendencia, Ayuno, Guia, Programador, Metas, Comer, ALIMENTOS, PLATOS, PROPUESTAS, msDe, ordenMin, desdeOrden, diaKey, HORA_MS, aMin, deMin, fmtHora, fmtDur, frase, sumarDias, plantillasDesde, resumenDia} = ctx;
+const {Coach, Retos, Racha, Logros, Anillo, semanaDe, Nutricion, Agenda, Recordatorios, Aprendizaje, Tendencia, Ayuno, Guia, Programador, Metas, Comer, ALIMENTOS, PLATOS, PROPUESTAS, msDe, ordenMin, desdeOrden, diaKey, HORA_MS, aMin, deMin, fmtHora, fmtDur, frase, sumarDias, plantillasDesde, resumenDia} = ctx;
 
 let fallas = 0, total = 0;
 function prueba(nombre, fn){ total++; try { fn(); console.log('  ✓ '+nombre); } catch (e) { fallas++; console.log('  ✗ '+nombre+'\n      '+e.message); } }
@@ -361,6 +361,123 @@ prueba('Con comidas registradas, la guía reparte lo que falta', () => {
   igual(g.kcal, 550); // (1750 − 750) × 1,2 / 2,2
 });
 prueba('Búsqueda sin tildes', () => cierto(Comer.buscar('platano', new Set()).includes('maduro_cocido') && Comer.buscar('frijol', new Set()).includes('frijol')));
+
+console.log('\nCoach: ajuste por tendencia');
+function pesosLineales(desde, dias, inicio, porDia){ const p = []; for (let d = 0; d < dias; d++) p.push({fecha:sumarDias(desde, d), peso:+(inicio + porDia*d).toFixed(2)}); return p; }
+function diasHechos(hoy, pct){ return [1,2,3,4,5,6,7].map(k => { const it = Agenda.generar(pl, sumarDias(hoy, -k), null); if (Math.random() < 2 && k/7 <= pct) it.forEach(i => Agenda.aplicar(i, 'completada', {hora:i.horaActual}, 1400)); else Agenda.cerrarDia(it); return {fecha:sumarDias(hoy, -k), items:it}; }); }
+const perfilA = {...mujer, meta:Metas.nueva(75, 71.5, '2026-10-01')};
+prueba('Estancada 3 semanas con buena adherencia: propone bajar 100 kcal', () => {
+  const hoy = '2026-11-28', pesos = pesosLineales('2026-11-01', 28, 74, 0);
+  const r = Coach.ajustePlan({perfil:perfilA, plan:Nutricion.plan({...perfilA, peso:74}), pesos, dias:diasHechos(hoy, 1), hoy});
+  igual(r.tipo, 'bajar'); igual(r.kcal, -100);
+});
+prueba('Estancada pero con poca adherencia: propone enfocarse en los hábitos, no comer menos', () => {
+  const hoy = '2026-11-28', pesos = pesosLineales('2026-11-01', 28, 74, 0);
+  igual(Coach.ajustePlan({perfil:perfilA, plan:Nutricion.plan({...perfilA, peso:74}), pesos, dias:diasHechos(hoy, 0.3), hoy}).tipo, 'adherencia');
+});
+prueba('Bajando más del 1 % por semana: propone subir 150 kcal', () => {
+  const hoy = '2026-11-28', pesos = pesosLineales('2026-11-01', 28, 76, -0.2), pf = {...perfilA, meta:Metas.nueva(76, 68, '2026-10-01')};
+  const r = Coach.ajustePlan({perfil:pf, plan:Nutricion.plan({...pf, peso:70.6}), pesos, dias:diasHechos(hoy, 1), hoy});
+  igual(r.tipo, 'subir'); igual(r.kcal, 150);
+});
+prueba('Bajando a buen ritmo (0,5 kg/semana): no propone cambios', () => {
+  const hoy = '2026-11-28', pesos = pesosLineales('2026-11-01', 28, 75, -0.07);
+  igual(Coach.ajustePlan({perfil:perfilA, plan:Nutricion.plan({...perfilA, peso:73}), pesos, dias:diasHechos(hoy, 1), hoy}), null);
+});
+prueba('Sin 21 días de pesajes suficientes: no ajusta', () => {
+  const pesos = [{fecha:'2026-11-01', peso:74}, {fecha:'2026-11-27', peso:74}];
+  igual(Coach.ajustePlan({perfil:perfilA, plan:Nutricion.plan(perfilA), pesos, dias:[], hoy:'2026-11-28'}), null);
+});
+prueba('No vuelve a ajustar antes de 3 semanas del último ajuste', () => {
+  const hoy = '2026-11-28', pesos = pesosLineales('2026-11-01', 28, 74, 0);
+  igual(Coach.ajustePlan({perfil:{...perfilA, ultimoAjuste:'2026-11-20'}, plan:Nutricion.plan(perfilA), pesos, dias:diasHechos(hoy, 1), hoy}), null);
+});
+prueba('El ajuste se aplica al plan y nunca baja del piso', () => {
+  igual(Nutricion.plan({...perfilA, peso:74, ajusteKcal:-100}).objetivo, Nutricion.plan({...perfilA, peso:74}).objetivo - 100);
+  const bajo = {...mujer, peso:58, estatura:150, edad:60, pesoObjetivo:52, actividad:'sedentario', ajusteKcal:-300};
+  cierto(Nutricion.plan(bajo).objetivo >= Math.min(1200, Math.round(Nutricion.plan({...bajo, ajusteKcal:0}).get)), 'piso');
+});
+prueba('En la fase de mantenimiento, si la tendencia sube, propone 100 kcal menos', () => {
+  const p = {...perfilA, meta:{...perfilA.meta, estado:'mantenimiento'}}, pesos = pesosLineales('2026-11-01', 28, 71, 0.06);
+  igual(Coach.ajustePlan({perfil:p, plan:Nutricion.plan({...p, peso:72.6}), pesos, dias:[], hoy:'2026-11-28'}).tipo, 'bajar');
+});
+
+console.log('\nCoach: seguridad');
+function semanaDiario(hoy, diario, saltadas){ return [1,2,3,4,5,6,7].map(k => { const it = Agenda.generar(pl, sumarDias(hoy, -k), null);
+  if (saltadas && k <= saltadas) Agenda.aplicar(it[0], 'no_realizada', {}, 300); return {fecha:sumarDias(hoy, -k), items:it, diario:k <= 4 ? diario : {}, comidas:[]}; }); }
+prueba('Baja de más del 1 % semanal en 2 semanas: alerta', () => {
+  const a = Coach.alertas({pesos:pesosLineales('2026-11-10', 18, 80, -0.25), dias:[], objetivo:1500, hoy:'2026-11-28'});
+  cierto(a.some(x => x.tipo === 'rapido'), JSON.stringify(a));
+});
+prueba('Mucha hambre y comidas saltadas varios días: alerta de restricción', () => {
+  cierto(Coach.alertas({pesos:[], dias:semanaDiario('2026-11-28', {hambre:'Mucha'}, 4), objetivo:1500, hoy:'2026-11-28'}).some(x => x.tipo === 'restriccion'));
+});
+prueba('Mucha hambre sin saltarse comidas: sin alerta de restricción', () => {
+  cierto(!Coach.alertas({pesos:[], dias:semanaDiario('2026-11-28', {hambre:'Mucha'}, 0), objetivo:1500, hoy:'2026-11-28'}).some(x => x.tipo === 'restriccion'));
+});
+prueba('Ánimo bajo 4 días de 7: alerta de ánimo', () => {
+  cierto(Coach.alertas({pesos:[], dias:semanaDiario('2026-11-28', {animo:'Bajo'}, 0), objetivo:1500, hoy:'2026-11-28'}).some(x => x.tipo === 'animo'));
+});
+
+console.log('\nRetos');
+function diaCon(f, mod){ const it = Agenda.generar([{id:'h1', tipo:'hidratacion', nombre:'Agua', hora:'09:00'}, {id:'h2', tipo:'hidratacion', nombre:'Agua', hora:'15:00'}, {id:'z', tipo:'descanso', nombre:'Dormir', hora:'22:30'}], f, null); mod && mod(it); return {fecha:f, items:it, comidas:[], diario:{}}; }
+prueba('Agua: el día cuenta solo si se confirmaron todos los vasos', () => {
+  igual(Retos.diaOk('agua', diaCon('2026-11-27', it => { it.forEach(i => i.tipo === 'hidratacion' && Agenda.aplicar(i, 'completada', {hora:i.horaActual}, 1400)); })), true);
+  igual(Retos.diaOk('agua', diaCon('2026-11-27', it => Agenda.aplicar(it[0], 'completada', {hora:'09:00'}, 1400))), false);
+});
+prueba('Dormir a tu hora: hasta 30 minutos de diferencia (incluida la madrugada)', () => {
+  igual(Retos.diaOk('dormir', diaCon('2026-11-27', it => Agenda.aplicar(it[2], 'completada', {hora:'22:50'}, 1400))), true);
+  igual(Retos.diaOk('dormir', diaCon('2026-11-27', it => Agenda.aplicar(it[2], 'completada', {hora:'00:10'}, 1400))), false);
+});
+prueba('Sin bebidas azucaradas: un día con gaseosa no cuenta; sin registros no aplica', () => {
+  igual(Retos.diaOk('sin_azucar', {comidas:[{momento:'almuerzo', modo:'alimentos', items:[{a:'arroz', n:1}, {a:'gaseosa', n:1}]}]}), false);
+  igual(Retos.diaOk('sin_azucar', {comidas:[]}), null);
+});
+prueba('Proteína en el desayuno: 2 huevos y arepa cuentan (≥ 15 g)', () => {
+  igual(Retos.diaOk('proteina_desayuno', {comidas:[{momento:'desayuno', modo:'alimentos', items:[{a:'huevo', n:2}, {a:'arepa', n:1}, {a:'queso_campesino', n:0.5}]}]}), true);
+  igual(Retos.diaOk('proteina_desayuno', {comidas:[{momento:'desayuno', modo:'alimentos', items:[{a:'pan', n:1}, {a:'tinto', n:1}]}]}), false);
+});
+prueba('Progreso del reto: 5 de 7 días lo supera; hoy no se cuenta como fallido', () => {
+  const r = Retos.nuevo('agua', '2026-11-22'), porFecha = {};
+  for (let k = 0; k < 6; k++) { const f = sumarDias('2026-11-22', k); porFecha[f] = diaCon(f, it => { if (k !== 2 && k !== 5) it.forEach(i => i.tipo === 'hidratacion' && Agenda.aplicar(i, 'completada', {hora:i.horaActual}, 1400)); }); }
+  const pr = Retos.progreso(r, porFecha, '2026-11-27');
+  igual(pr.logrados, 4); igual(pr.dias[5].ok, null); igual(pr.dias[6].ok, undefined); igual(pr.superado, false);
+});
+prueba('Sugiere retos donde hay espacio para mejorar y que apliquen', () => {
+  const dias = [1,2,3,4,5,6,7].map(k => diaCon(sumarDias('2026-11-28', -k), it => it.forEach(i => i.tipo === 'hidratacion' && Agenda.aplicar(i, 'completada', {hora:i.horaActual}, 1400))));
+  const s = Retos.sugeridos({dias, ayunoActivo:false, registra:false});
+  cierto(!s.includes('agua') && s.includes('dormir') && !s.includes('ayuno') && !s.includes('sin_azucar'), s.join(','));
+});
+
+console.log('\nRacha y logros');
+function diasRacha(hoy, patron){ return patron.map((ok, k) => { const f = sumarDias(hoy, -(k+1)), it = Agenda.generar(pl, f, null);
+  if (ok) it.forEach(i => Agenda.aplicar(i, 'completada', {hora:i.horaActual}, 1400)); else Agenda.cerrarDia(it); return {fecha:f, items:it}; }); }
+prueba('10 días cumplidos seguidos = racha de 10', () => igual(Racha.calcular(diasRacha('2026-11-28', Array(10).fill(true)), '2026-11-28', [], '2026-11-18').dias, 10));
+prueba('Un mal día en la semana usa el comodín y la racha sigue', () => {
+  const r = Racha.calcular(diasRacha('2026-11-28', [true, false, true, true, true]), '2026-11-28', [], '2026-11-23');
+  igual(r.dias, 4); igual(r.comodinDisponible, false);
+});
+prueba('Dos malos días en la misma semana cortan la racha', () => {
+  igual(Racha.calcular(diasRacha('2026-11-28', [true, false, true, false, true, true]), '2026-11-28', [], '2026-11-20').dias, 2);
+});
+prueba('Días sin nada programado no cuentan ni rompen', () => {
+  const d = diasRacha('2026-11-28', [true, true, true]); d[1].items = [];
+  igual(Racha.calcular(d, '2026-11-28', [], '2026-11-25').dias, 2);
+});
+prueba('Logros nuevos según el contexto, sin repetir los ya ganados', () => {
+  const n = Logros.nuevos({racha:8, aguaSeguidos:0, comidasRegistradas:25, ayunosCompletos:3, retosSuperados:1, semanasConPeso:2, metasLogradas:0}, {comidas20:'2026-11-01'});
+  igual(n.join(','), 'racha7,reto1');
+});
+prueba('Semanas seguidas con pesaje', () => igual(Logros.semanasConPeso([{fecha:'2026-11-27'}, {fecha:'2026-11-20'}, {fecha:'2026-11-12'}, {fecha:'2026-10-20'}], '2026-11-28'), 3));
+prueba('Anillo del día por categorías', () => {
+  const it = Agenda.generar(dia, '2026-11-27', null); Agenda.aplicar(it[0], 'completada', {hora:'07:30'}, 1400);
+  const a = Anillo.calcular(it); igual(a.comida.t, 4); igual(a.comida.h, 1); igual(a.agua.t, 1); igual(a.total.t, 6);
+});
+prueba('Aviso de la revisión semanal el domingo a las 10:00 a. m.', () => {
+  const p = Programador.planificar({fecha:'2026-11-28', items:[], plantillas:[], ahoraMs:msDe('2026-11-28','08:00'), prefs:prefsA, ayuno:{activo:false}, ayunos:[], revision:{vistas:{}}});
+  igual(p.filter(n => n.tipo === 'revision').length, 1); igual(p.find(n => n.tipo === 'revision').at, msDe('2026-11-29','10:00'));
+});
+prueba('El lunes es el inicio de la semana del comodín', () => { igual(semanaDe('2026-11-29'), '2026-11-23'); igual(semanaDe('2026-11-30'), '2026-11-30'); });
 
 console.log('\n'+(total - fallas)+' de '+total+' pruebas superadas'+(fallas ? ', '+fallas+' fallidas' : '')+'.\n');
 process.exitCode = fallas ? 1 : 0;

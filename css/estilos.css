@@ -6,6 +6,8 @@
   --manana:#F6D673; --manana-ink:#2A2206;
   --tarde:#BCDFEA; --tarde-ink:#0F2F39;
   --noche:#2F346C; --noche-ink:#F0F1FF;
+  --c-agua:#2E86AB; --c-mov:#D9A21B; --c-descanso:#5B5FA8;
+  --c-verdura:#5E9F6E; --c-proteina:#C2563E; --c-carbo:#E0AE35;
   color-scheme:light;
   box-sizing:border-box;
   padding-top:env(safe-area-inset-top,0px);
@@ -20,6 +22,8 @@
     --manana:#574811; --manana-ink:#FFF2C6;
     --tarde:#163945; --tarde-ink:#DCF2F8;
     --noche:#252A58; --noche-ink:#ECEDFF;
+    --c-agua:#6CC3E0; --c-mov:#F2C14E; --c-descanso:#9EA2F0;
+    --c-verdura:#7CC39E; --c-proteina:#E58A72; --c-carbo:#F2C14E;
     color-scheme:dark;
   }
 }
@@ -31,6 +35,8 @@
   --manana:#574811; --manana-ink:#FFF2C6;
   --tarde:#163945; --tarde-ink:#DCF2F8;
   --noche:#252A58; --noche-ink:#ECEDFF;
+    --c-agua:#6CC3E0; --c-mov:#F2C14E; --c-descanso:#9EA2F0;
+    --c-verdura:#7CC39E; --c-proteina:#E58A72; --c-carbo:#F2C14E;
   color-scheme:dark;
 }
 html{scroll-padding-top:env(safe-area-inset-top,0px);-webkit-text-size-adjust:100%}
@@ -69,15 +75,16 @@ h1,h2,h3,.q,.num{font-family:"Bricolage Grotesque","Avenir Next","Segoe UI",syst
 /* Día */
 .sec{font-size:22px;font-weight:700;margin:0 0 6px}
 .dia{list-style:none;margin:0;padding:0;position:relative}
-.dia::before{content:"";position:absolute;left:91px;top:18px;bottom:18px;width:2px;background:var(--line)}
-.fila{display:grid;grid-template-columns:74px 18px 1fr;column-gap:10px;align-items:start;padding:6px 0}
-.fila .hora{font-variant-numeric:tabular-nums;color:var(--muted);font-size:14px;text-align:right;padding-top:12px;white-space:nowrap}
-.punto{width:18px;height:18px;border-radius:50%;background:var(--bg);border:2px solid var(--line);margin-top:13px;position:relative;z-index:1}
-.e-pendiente .punto{border-color:var(--pend);background:var(--pend)}
-.e-en_curso .punto{border:5px solid var(--accent);background:var(--bg)}
-.e-completada .punto{border-color:var(--accent);background:var(--accent)}
-.e-pospuesta .punto{border-color:var(--pend);border-style:dashed}
-.e-no_realizada .punto{border-color:var(--skip);background:var(--skip)}
+.dia::before{content:"";position:absolute;left:99px;top:22px;bottom:22px;width:2px;background:var(--line)}
+.fila{display:grid;grid-template-columns:74px 32px 1fr;column-gap:10px;align-items:start;padding:6px 0}
+.fila .hora{font-variant-numeric:tabular-nums;color:var(--muted);font-size:14px;text-align:right;padding-top:13px;white-space:nowrap}
+.punto{width:32px;height:32px;border-radius:50%;background:var(--bg);border:2px solid var(--line);margin-top:6px;position:relative;z-index:1;display:grid;place-items:center;color:var(--muted)}
+.punto .ico{width:18px;height:18px}
+.e-pendiente .punto{border-color:var(--pend);background:var(--pend);color:#fff}
+.e-en_curso .punto{border:3px solid var(--accent);background:var(--accent-soft);color:var(--accent)}
+.e-completada .punto{border-color:var(--accent);background:var(--accent);color:var(--accent-ink)}
+.e-pospuesta .punto{border-color:var(--pend);border-style:dashed;color:var(--pend)}
+.e-no_realizada .punto{border-color:var(--skip);background:var(--skip);color:var(--bg)}
 .e-no_confirmada .punto{border-style:dashed}
 .fila-btn{display:grid;width:100%;text-align:left;background:none;border:0;color:inherit;font:inherit;padding:8px 10px;margin-left:-10px;border-radius:14px;cursor:pointer}
 .fila-btn:hover:not(:disabled){background:var(--surface)}
@@ -145,7 +152,8 @@ summary{cursor:pointer;font-weight:700;padding:12px 0}
 /* Navegación */
 .tabs{position:fixed;left:0;right:0;bottom:0;background:var(--surface);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom,0px);z-index:20}
 .tabs .in{max-width:560px;margin:0 auto;display:grid;grid-template-columns:repeat(5,1fr)}
-.tabs button{font:inherit;font-size:14px;background:none;border:0;color:var(--muted);padding:14px 4px 16px;cursor:pointer;position:relative}
+.tabs button{font:inherit;font-size:12.5px;background:none;border:0;color:var(--muted);padding:10px 2px 12px;cursor:pointer;position:relative;display:grid;justify-items:center;gap:3px}
+.tabs .ico{width:23px;height:23px}
 .tabs button[aria-current="page"]{color:var(--accent);font-weight:700}
 .tabs button[aria-current="page"]::before{content:"";position:absolute;top:0;left:30%;right:30%;height:3px;border-radius:0 0 3px 3px;background:var(--accent)}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(76px + env(safe-area-inset-bottom,0px));background:var(--ink);color:var(--bg);padding:12px 16px;border-radius:16px;display:flex;gap:16px;align-items:center;z-index:30;width:max-content;max-width:calc(100% - 32px);font-size:16px}
@@ -271,3 +279,128 @@ body.con-hoja{overflow:hidden}
 .sugerencia.celebra{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .sugerencia.celebra .sub{color:var(--accent-ink);opacity:.85}
 .sugerencia.celebra .acciones{--hero-bg:var(--accent);--hero-ink:var(--accent-ink);color:var(--accent-ink)}
+
+/* 1.4 · Cabecera con anillo y racha */
+.cab-coach{align-items:center}
+.cab-coach > div{min-width:0}
+.racha{margin:6px 0 0;font-size:15px;color:var(--muted);display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+.racha b{color:var(--ink)}
+.comodin{font-size:12px;font-weight:700;color:var(--accent);background:var(--accent-soft);border-radius:999px;padding:2px 8px}
+.anillo{flex:none;background:none;border:0;padding:0;cursor:pointer;border-radius:50%;color:var(--ink)}
+.anillo .pista{fill:none;stroke:var(--line);stroke-width:7;stroke-linecap:round}
+.anillo .lleno{fill:none;stroke-width:7;stroke-linecap:round}
+.anillo text{font-family:"Bricolage Grotesque","Avenir Next",system-ui,sans-serif;font-size:14px;font-weight:700;fill:currentColor}
+.anillo-detalle{list-style:none;padding:12px 14px;margin:10px 0 0;background:var(--surface);border:1.5px solid var(--line);border-radius:16px;display:grid;gap:6px;font-size:15px}
+.anillo-detalle li{display:flex;align-items:center;gap:10px}
+.anillo-detalle i{width:12px;height:12px;border-radius:50%;flex:none}
+.anillo-detalle b{margin-left:auto}
+
+/* 1.4 · Tarjetas del coach */
+.sugerencia.alerta{border-color:var(--warn);background:var(--warn-soft)}
+.sugerencia.alerta .sub{color:var(--warn)}
+.sugerencia.alerta .acciones{--hero-bg:var(--warn-soft);--hero-ink:var(--warn);color:var(--warn)}
+
+/* 1.4 · Reto de la semana */
+.reto-card{background:var(--surface);border:1.5px solid var(--line);border-radius:22px;padding:18px;margin:0 0 28px}
+.reto-card .sub{margin:0;color:var(--accent);font-weight:700}
+.reto-card .q{font-size:22px;line-height:1.2;margin:4px 0 12px}
+.puntos{list-style:none;display:grid;grid-template-columns:repeat(7,1fr);gap:6px;padding:0;margin:0 0 10px}
+.puntos li{display:grid;place-items:center}
+.puntos li span{display:grid;place-items:center;width:36px;height:36px;border-radius:50%;font-size:13px;font-weight:700;border:2px solid var(--line);color:var(--muted)}
+.puntos .p-si span{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.puntos .p-no span{border-style:dashed;opacity:.7}
+.puntos .p-hoy span{border-color:var(--accent);color:var(--accent)}
+
+/* 1.4 · Tu semana */
+.destacado{background:var(--accent);color:var(--accent-ink);border-radius:24px;padding:20px;margin:0 0 16px}
+.destacado p{margin:0;font-family:"Bricolage Grotesque","Avenir Next",system-ui,sans-serif;font-size:22px;line-height:1.25;font-weight:600}
+.cifras{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:0 0 16px}
+.cifra-box{background:var(--surface);border:1.5px solid var(--line);border-radius:18px;padding:14px;display:grid;gap:2px}
+.cifra-box b{font-family:"Bricolage Grotesque","Avenir Next",system-ui,sans-serif;font-size:28px;line-height:1.1}
+.cifra-box span{font-size:14px;color:var(--muted)}
+
+/* 1.4 · Logros */
+.logros{list-style:none;padding:0;margin:8px 0 0;display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.logros li{border:1.5px dashed var(--line);border-radius:16px;padding:12px;display:grid;gap:4px;color:var(--muted)}
+.logros li b{font-size:15px}
+.logros li span{font-size:13px}
+.logros li.ganado{border-style:solid;border-color:var(--accent);background:var(--accent-soft);color:var(--ink)}
+
+/* 1.4.1 · Íconos */
+.ico{width:20px;height:20px;flex:none;vertical-align:-4px}
+.sugerencia .sub,.reto-card .sub{display:flex;align-items:center;gap:8px}
+.racha .llama{width:17px;height:17px;color:var(--c-proteina)}
+.racha.sube .llama{animation:latido .6s ease-out 2}
+@keyframes latido{50%{transform:scale(1.35)}}
+
+/* 1.4.1 · Cordillera de la tarjeta «Ahora» */
+.ahora{position:relative;overflow:hidden;isolation:isolate}
+.ahora .contenido{position:relative;z-index:1}
+.paisaje{position:absolute;left:0;right:0;bottom:0;width:100%;height:130px;z-index:0;pointer-events:none;color:var(--hero-ink)}
+.paisaje .cerro{fill:currentColor}
+.paisaje .c1{opacity:.07}
+.paisaje .c2{opacity:.11}
+.paisaje .astro{fill:currentColor;opacity:.13}
+.paisaje .rayos{fill:none;stroke:currentColor;stroke-width:6;stroke-linecap:round}
+.ahora[data-momento="noche"] .paisaje .astro{opacity:.3}
+.ahora[data-momento="noche"] .estrella{opacity:.9}
+@media (prefers-reduced-motion: no-preference){
+  .paisaje.aparece .astro{animation:amanecer 1.1s cubic-bezier(.2,.8,.2,1) both}
+  .paisaje.aparece .c1{animation:cerro 900ms ease-out both}
+  .paisaje.aparece .c2{animation:cerro 900ms 120ms ease-out both}
+  @keyframes amanecer{from{transform:translateY(26px);opacity:0}}
+  @keyframes cerro{from{transform:translateY(18px)}}
+  .contenido.entra{animation:entrar .32s cubic-bezier(.2,.8,.2,1)}
+  @keyframes entrar{from{opacity:0;transform:translateY(10px)}}
+  .fila.pop .punto{animation:salto .5s cubic-bezier(.3,1.6,.5,1)}
+  @keyframes salto{0%{transform:scale(.6)}100%{transform:scale(1)}}
+  .toast{animation:tostada .25s ease-out}
+  @keyframes tostada{from{opacity:0;transform:translate(-50%,10px)}}
+  .hoja-fondo{animation:fundir .2s ease-out}
+  @keyframes fundir{from{opacity:0}}
+  .btn,.opcion-grande,.segmentos button,.paso-n button{transition:transform .08s ease}
+  .btn:active,.opcion-grande:active,.segmentos button:active,.paso-n button:active{transform:scale(.97)}
+}
+
+/* 1.4.1 · Reloj del ayuno */
+.reloj-ayuno{position:relative;width:176px;height:176px;margin:18px auto 6px}
+.reloj-ayuno svg{width:100%;height:100%}
+.reloj-ayuno .pista{fill:none;stroke:currentColor;stroke-width:10;opacity:.18}
+.reloj-ayuno .lleno{fill:none;stroke:currentColor;stroke-width:10;stroke-linecap:round;transition:stroke-dasharray .9s cubic-bezier(.2,.8,.2,1)}
+.reloj-ayuno .centro{position:absolute;inset:0;display:grid;place-content:center;text-align:center}
+.reloj-ayuno .centro b{font-family:"Bricolage Grotesque","Avenir Next",system-ui,sans-serif;font-size:26px;line-height:1.1}
+.reloj-ayuno .centro span{font-size:14px;opacity:.85}
+
+/* 1.4.1 · Barras y anillo animados */
+.barra i,.barra-ayuno i{transition:width .7s cubic-bezier(.2,.8,.2,1)}
+.anillo .lleno{transition:stroke-dasharray .9s cubic-bezier(.2,.8,.2,1)}
+
+/* 1.4.1 · Plato */
+.plato .borde{fill:var(--surface);stroke:var(--line);stroke-width:2}
+.plato .fondo{fill:var(--bg)}
+.plato .guia path{stroke:var(--muted);stroke-width:2.5;stroke-linecap:round}
+.plato-guia{display:flex;gap:14px;align-items:center;margin:8px 0 10px}
+.plato{flex:none}
+.leyenda-plato{list-style:none;padding:0;margin:0;display:grid;gap:4px;font-size:14px}
+.leyenda-plato li{display:flex;align-items:center;gap:8px}
+.leyenda-plato i{width:12px;height:12px;border-radius:3px;flex:none}
+.consejo-plato{margin:0 0 6px;font-weight:700}
+.propuesta{display:grid;grid-template-columns:1fr 64px;column-gap:16px}
+.propuesta > *:not(.plato){grid-column:1/-1}
+.propuesta > .plato{grid-column:2;grid-row:1/span 2}
+.propuesta > h3{grid-column:1;grid-row:1}
+.propuesta > ul{grid-column:1;grid-row:2}
+
+/* 1.4.1 · Bienvenida y estados vacíos */
+.bienvenida{margin:0 0 22px;min-height:190px;display:flex;align-items:flex-start}
+.bienvenida .marca{font-family:"Bricolage Grotesque","Avenir Next",system-ui,sans-serif;font-size:34px;font-weight:700;letter-spacing:.02em;margin:0 0 6px;display:flex;align-items:center;gap:10px}
+.bienvenida .marca .ico{width:34px;height:34px}
+.bienvenida p{margin:0;max-width:24ch}
+.vacio{display:flex;gap:12px;align-items:center;color:var(--muted)}
+.vacio .ico{width:36px;height:36px}
+
+/* 1.4.1 · Celebración */
+.confeti{position:fixed;inset:0;pointer-events:none;z-index:60;overflow:hidden}
+.confeti i{position:absolute;top:-16px;width:9px;height:14px;border-radius:3px;animation:caer 1.4s cubic-bezier(.25,.6,.4,1) forwards}
+.confeti i.hoja{width:12px;height:12px;border-radius:0 100% 0 100%}
+@keyframes caer{to{transform:translate(var(--x), 70vh) rotate(var(--r));opacity:0}}
