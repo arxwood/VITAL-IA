@@ -1,0 +1,858 @@
+/* VITALIA 1.0 · Aplicación (interfaz, almacenamiento y avisos). Usa js/nucleo.js. */
+'use strict';
+
+/* =========================================================
+   ALMACENAMIENTO LOCAL (IndexedDB, con respaldo en memoria)
+   ========================================================= */
+var Store = {
+  db:null, persistente:false, mem:{kv:new Map(), ev:[]},
+  abrir: async function(){
+    try {
+      if (!('indexedDB' in window)) throw new Error('sin IndexedDB');
+      this.db = await new Promise(function(res, rej){
+        var r = indexedDB.open('vitalia', 1);
+        r.onupgradeneeded = function(){
+          var db = r.result;
+          if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+          if (!db.objectStoreNames.contains('eventos')) db.createObjectStore('eventos', {autoIncrement:true});
+        };
+        r.onsuccess = function(){ res(r.result); };
+        r.onerror = function(){ rej(r.error); };
+        r.onblocked = function(){ rej(new Error('bloqueada')); };
+      });
+      this.persistente = true;
+    } catch (e) { this.db = null; this.persistente = false; }
+  },
+  _tx: function(store, modo, fn){
+    var db = this.db;
+    return new Promise(function(res, rej){
+      var tx = db.transaction(store, modo); var out;
+      var r = fn(tx.objectStore(store));
+      if (r) r.onsuccess = function(){ out = r.result; };
+      tx.oncomplete = function(){ res(out); };
+      tx.onerror = function(){ rej(tx.error); };
+      tx.onabort = function(){ rej(tx.error); };
+    });
+  },
+  get: async function(k){
+    if (!this.db) return this.mem.kv.get(k);
+    try { return await this._tx('kv','readonly', function(st){ return st.get(k); }); }
+    catch (e) { return this.mem.kv.get(k); }
+  },
+  set: async function(k, v){
+    this.mem.kv.set(k, v);
+    if (!this.db) return;
+    try { await this._tx('kv','readwrite', function(st){ return st.put(v, k); }); }
+    catch (e) { this.persistente = false; }
+  },
+  evento: async function(e){
+    this.mem.ev.push(e);
+    if (!this.db) return;
+    try { await this._tx('eventos','readwrite', function(st){ return st.add(e); }); } catch (err) {}
+  },
+  contarEventos: async function(){
+    if (!this.db) return this.mem.ev.length;
+    try { return await this._tx('eventos','readonly', function(st){ return st.count(); }); }
+    catch (e) { return this.mem.ev.length; }
+  },
+  exportar: async function(){
+    var kv = {}, eventos = [];
+    if (!this.db) {
+      this.mem.kv.forEach(function(v, k){ kv[k] = v; }); eventos = this.mem.ev.slice();
+    } else {
+      var db = this.db;
+      await new Promise(function(res, rej){
+        var tx = db.transaction('kv','readonly'); var c = tx.objectStore('kv').openCursor();
+        c.onsuccess = function(){ var cur = c.result; if (cur) { kv[cur.key] = cur.value; cur.continue(); } };
+        tx.oncomplete = res; tx.onerror = function(){ rej(tx.error); };
+      });
+      eventos = await this._tx('eventos','readonly', function(st){ return st.getAll(); });
+    }
+    return {app:'VITALIA', version:VERSION, exportado:new Date().toISOString(), kv:kv, eventos:eventos || []};
+  },
+  importar: async function(datos){
+    await this.borrarTodo();
+    var self = this;
+    var claves = Object.keys(datos.kv);
+    for (var k = 0; k < claves.length; k++) await self.set(claves[k], datos.kv[claves[k]]);
+    if (!this.db) { this.mem.ev = (datos.eventos || []).slice(); return; }
+    await this._tx('eventos','readwrite', function(st){ (datos.eventos || []).forEach(function(e){ st.add(e); }); return null; });
+  },
+  borrarTodo: async function(){
+    this.mem = {kv:new Map(), ev:[]};
+    if (!this.db) return;
+    await this._tx('kv','readwrite', function(st){ return st.clear(); });
+    await this._tx('eventos','readwrite', function(st){ return st.clear(); });
+  }
+};
+
+/* =========================================================
+   ESTADO
+   ========================================================= */
+var S = {
+  perfil:null, plantillas:[], pesos:[], prefs:null, descartadas:{},
+  dia:null, historial:[], diario:{}, diarios:[], sugerencias:[],
+  tab:'hoy', abierto:null, posponerDe:null, horaDe:null,
+  onboarding:null, edicion:null, toast:null, totalEventos:0,
+  confirmarBorrado:false, recienCreado:false, reloj:null, diarioAbierto:false,
+  importPendiente:null, descargas:null, avisoPermiso:null
+};
+var $ = function(s){ return document.querySelector(s); };
+var esc = function(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); };
+
+function momento(){ var h = new Date().getHours(); return (h >= 5 && h < 12) ? 'manana' : (h >= 12 && h < 18) ? 'tarde' : 'noche'; }
+function saludo(){ var m = momento(); return m === 'manana' ? 'Buenos días' : m === 'tarde' ? 'Buenas tardes' : 'Buenas noches'; }
+function tipo(i){ return TIPOS[i.tipo] || TIPOS.personal; }
+function pregunta(i){ return tipo(i).q || ('¿Hiciste esto: '+i.nombre.toLowerCase()+'?'); }
+function minuscula(s){ return s.charAt(0).toLowerCase()+s.slice(1); }
+
+async function registrar(i, de, a, origen){
+  S.totalEventos++;
+  await Store.evento({ts:Date.now(), fecha:i.fecha, instId:i.id, plantillaId:i.plantillaId, tipo:i.tipo,
+    de:de, a:a, origen:origen, horaProgramada:i.horaProgramada, horaActual:i.horaActual, horaReal:i.horaReal});
+}
+async function guardarDia(){ await Store.set('dia:'+S.dia.fecha, S.dia.items); }
+
+/* =========================================================
+   CICLO DEL DÍA
+   ========================================================= */
+async function prepararDia(){
+  var hoy = hoyKey();
+  var ultimo = await Store.get('ultimoDia');
+  if (ultimo && ultimo !== hoy) {
+    var previa = await Store.get('dia:'+ultimo);
+    if (previa) {
+      var c = Agenda.cerrarDia(previa);
+      for (var k = 0; k < c.length; k++) await registrar(c[k].i, c[k].de, 'no_confirmada', 'sistema');
+      await Store.set('dia:'+ultimo, previa);
+    }
+  }
+  var items = await Store.get('dia:'+hoy);
+  if (!items) {
+    var desde = (S.perfil.creado === hoy) ? ahoraMin() - 30 : null;
+    items = Agenda.generar(S.plantillas, hoy, desde);
+    await Store.set('dia:'+hoy, items);
+  }
+  S.dia = {fecha:hoy, items:items};
+  await Store.set('ultimoDia', hoy);
+
+  S.historial = []; S.diarios = [];
+  for (var d = 1; d <= 28; d++) {
+    var f = sumarDias(hoy, -d);
+    var it = await Store.get('dia:'+f); if (it) S.historial.push({fecha:f, items:it});
+    if (d <= 14) { var di = await Store.get('diario:'+f); if (di) S.diarios.push({fecha:f, d:di}); }
+  }
+  S.diario = await Store.get('diario:'+hoy) || {};
+  calcularSugerencias();
+  await tick(false);
+}
+/* Una sugerencia a la vez y, una vez respondida, ninguna más ese día. Primero las de horario. */
+function calcularSugerencias(){
+  S.sugerencias = Aprendizaje.sugerencias(S.historial, S.plantillas, S.descartadas, S.dia.fecha)
+    .sort(function(a, b){ return (a.tipo === 'horario' ? 0 : 1) - (b.tipo === 'horario' ? 0 : 1); });
+}
+
+async function tick(renderizar){
+  if (!S.dia || S.onboarding) return;
+  if (S.dia.fecha !== hoyKey()) { await prepararDia(); render(); return; }
+  var ahora = ahoraMin(), cambio = false;
+  var c = Agenda.vencer(S.dia.items, ahora);
+  for (var k = 0; k < c.length; k++) { await registrar(c[k].i, c[k].de, 'pendiente', 'sistema'); cambio = true; }
+  var avisosHoy = S.dia.items.reduce(function(s, i){ return s + (i.avisos || 0); }, 0);
+  var pend = Agenda.ordenar(S.dia.items).filter(function(i){ return i.estado === 'pendiente'; });
+  for (var j = 0; j < pend.length; j++) {
+    if (Recordatorios.debeAvisar(pend[j], ahora, S.prefs, avisosHoy)) {
+      Recordatorios.marcar(pend[j], ahora); avisosHoy++; cambio = true;
+      notificar(pend[j]);
+    }
+  }
+  if (cambio) {
+    await guardarDia();
+    if (renderizar !== false && !S.horaDe && !S.posponerDe && !document.activeElement.matches('input,textarea,select')) render();
+  }
+  var n = pend.length;
+  document.title = n ? '('+n+') VITALIA' : 'VITALIA';
+}
+function iniciarReloj(){
+  if (S.reloj) return;
+  S.reloj = setInterval(function(){ tick(); }, 30000);
+  document.addEventListener('visibilitychange', function(){ if (!document.hidden) tick(); });
+}
+
+/* =========================================================
+   AVISOS DEL SISTEMA
+   ========================================================= */
+function permisoNotif(){ return ('Notification' in window) ? Notification.permission : 'no-disponible'; }
+async function notificar(i){
+  if (!S.prefs.notificaciones || permisoNotif() !== 'granted' || document.visibilityState === 'visible') return;
+  var t = tipo(i);
+  var opciones = {body:i.nombre+', programado para las '+fmtHora(i.horaActual), tag:i.id, renotify:true,
+    icon:'iconos/icono-192.png', data:{id:i.id},
+    actions:[{action:'completada', title:t.hecho}, {action:'posponer15', title:'Posponer 15 min'}]};
+  try {
+    var reg = ('serviceWorker' in navigator) ? await navigator.serviceWorker.getRegistration() : null;
+    if (reg) { await reg.showNotification(pregunta(i), opciones); return; }
+    delete opciones.actions;
+    var n = new Notification(pregunta(i), opciones);
+    n.onclick = function(){ window.focus(); n.close(); };
+  } catch (e) {}
+}
+async function accionExterna(id, acc){
+  if (!S.dia) return;
+  S.tab = 'hoy';
+  if (acc === 'completada') await accion(id, 'completada');
+  else if (acc === 'posponer15') await accion(id, 'pospuesta', {min:15});
+  else render();
+}
+async function activarNotificaciones(activar){
+  if (!activar) { S.prefs.notificaciones = false; await Store.set('prefs', S.prefs); S.avisoPermiso = null; render(); return; }
+  if (!('Notification' in window)) { S.avisoPermiso = 'Este navegador no permite avisos del sistema.'; render(); return; }
+  var p = Notification.permission;
+  if (p === 'default') { try { p = await Notification.requestPermission(); } catch (e) { p = 'denied'; } }
+  if (p === 'granted') { S.prefs.notificaciones = true; S.avisoPermiso = null; await Store.set('prefs', S.prefs); }
+  else { S.prefs.notificaciones = false; S.avisoPermiso = 'El navegador bloqueó los avisos. Puedes permitirlos en la configuración del sitio y volver a activarlos aquí.'; }
+  render();
+}
+
+/* =========================================================
+   ACCIONES SOBRE ACTIVIDADES
+   ========================================================= */
+async function accion(id, a, opciones){
+  var i = S.dia.items.find(function(x){ return x.id === id; });
+  if (!i) return;
+  var antes = Object.assign({}, i); var de = i.estado;
+  if (!Agenda.aplicar(i, a, opciones, ahoraMin())) return;
+  await registrar(i, de, a, 'usuario');
+  await guardarDia();
+  S.abierto = null; S.posponerDe = null; S.horaDe = null;
+  mostrarToast(mensajeTras(i, a), antes);
+  render();
+}
+function mensajeTras(i, a){
+  if (a === 'completada') return frase('Anotado: '+minuscula(i.nombre)+' a las '+fmtHora(i.horaReal));
+  if (a === 'pospuesta') return frase('Te vuelvo a preguntar a las '+fmtHora(i.horaActual));
+  if (a === 'en_curso') return 'Avísame cuando termines.';
+  return 'Anotado. Seguimos con lo siguiente.';
+}
+async function deshacer(){
+  var t = S.toast; if (!t || !t.antes) return;
+  var idx = S.dia.items.findIndex(function(x){ return x.id === t.antes.id; });
+  if (idx === -1) return;
+  var actual = S.dia.items[idx];
+  S.dia.items[idx] = t.antes;
+  await registrar(t.antes, actual.estado, t.antes.estado, 'deshacer');
+  await guardarDia();
+  ocultarToast(); render();
+}
+var toastTimer = null;
+function mostrarToast(texto, antes){
+  S.toast = {texto:texto, antes:antes || null};
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(ocultarToast, 6000);
+}
+function ocultarToast(){ S.toast = null; clearTimeout(toastTimer); renderToast(); }
+function renderToast(){
+  var z = $('#toast-zona');
+  if (!S.toast) { z.innerHTML = ''; return; }
+  z.innerHTML = '<div class="toast" role="status"><span>'+esc(S.toast.texto)+'</span>'+
+    (S.toast.antes ? '<button data-a="deshacer">Deshacer</button>' : '')+'</div>';
+}
+
+/* =========================================================
+   VISTAS: HOY
+   ========================================================= */
+function bannerHTML(){
+  if (Store.persistente) return '';
+  return '<p class="aviso">Este navegador no permite guardar datos aquí, así que lo que registres se perderá al cerrar la página. Prueba en otro navegador o fuera del modo privado.</p>';
+}
+function cabeceraHTML(){
+  var f = new Date().toLocaleDateString('es-CO', {weekday:'long', day:'numeric', month:'long'});
+  var nom = S.perfil.nombre ? ', '+esc(S.perfil.nombre) : '';
+  return '<header class="cab"><p class="hola">'+saludo()+nom+'</p><p class="fecha">'+esc(f)+'</p></header>';
+}
+function accionesHTML(i, ctx){
+  var t = tipo(i);
+  if (S.posponerDe === i.id) {
+    return '<div class="acciones"><p class="sub">¿Cuánto lo pospongo?</p><div class="chips">'+
+      [15,30,60].map(function(m){ return '<button class="btn btn-sec" data-a="posponer" data-id="'+i.id+'" data-min="'+m+'">'+(m === 60 ? '1 hora' : m+' min')+'</button>'; }).join('')+
+      '</div><div class="links"><button class="btn-text" data-a="cancelar">Cancelar</button></div></div>';
+  }
+  if (S.horaDe === i.id) {
+    return '<div class="acciones"><label class="sub" for="hora-'+ctx+'-'+i.id+'">¿A qué hora lo hiciste?</label>'+
+      '<input type="time" id="hora-'+ctx+'-'+i.id+'" value="'+deMin(ahoraMin())+'">'+
+      '<div class="btn-row"><button class="btn btn-main" data-a="hora-guardar" data-id="'+i.id+'" data-ctx="'+ctx+'">Guardar</button>'+
+      '<button class="btn btn-sec" data-a="cancelar">Cancelar</button></div></div>';
+  }
+  if (i.estado === 'en_curso') {
+    return '<div class="acciones"><button class="btn btn-main" data-a="hacer" data-id="'+i.id+'" data-e="completada">'+esc(t.fin)+'</button>'+
+      '<button class="btn btn-sec" data-a="hacer" data-id="'+i.id+'" data-e="no_realizada">No pude hacerlo</button></div>';
+  }
+  return '<div class="acciones">'+
+    '<button class="btn btn-main" data-a="hacer" data-id="'+i.id+'" data-e="completada">'+esc(t.hecho)+'</button>'+
+    '<div class="btn-row"><button class="btn btn-sec" data-a="hacer" data-id="'+i.id+'" data-e="en_curso">'+esc(t.curso)+'</button>'+
+    '<button class="btn btn-sec" data-a="posponer-abrir" data-id="'+i.id+'">Posponer</button></div>'+
+    '<div class="links"><button class="btn-text" data-a="hora-abrir" data-id="'+i.id+'">Lo hice a otra hora</button>'+
+    '<button class="btn-text" data-a="hacer" data-id="'+i.id+'" data-e="no_realizada">'+esc(t.no)+'</button></div></div>';
+}
+function heroHTML(){
+  var items = Agenda.ordenar(S.dia.items);
+  var enCurso = items.find(function(i){ return i.estado === 'en_curso'; });
+  var pend = items.filter(function(i){ return i.estado === 'pendiente'; });
+  var c = '';
+  if (enCurso) {
+    c = '<p class="meta">'+esc(enCurso.nombre)+': empezaste a las '+fmtHora(enCurso.inicio || enCurso.horaActual)+'</p>'+
+        '<h1 class="q">¿Ya terminaste?</h1>'+accionesHTML(enCurso, 'hero');
+  } else if (pend.length) {
+    var i = pend[0];
+    var pos = i.pospuestas ? ' (pospuesto '+(i.pospuestas === 1 ? 'una vez' : i.pospuestas+' veces')+')' : '';
+    c = '<p class="meta">'+esc(i.nombre)+', programado para las '+fmtHora(i.horaActual)+pos+'</p>'+
+        '<h1 class="q">'+esc(pregunta(i))+'</h1>'+accionesHTML(i, 'hero');
+    if (pend.length > 1) c += '<p class="mas">Tienes '+(pend.length-1)+(pend.length === 2 ? ' actividad más' : ' actividades más')+' por confirmar en tu día.</p>';
+  } else {
+    var sig = items.find(function(i){ return i.estado === 'programada' || i.estado === 'pospuesta'; });
+    if (sig) {
+      c = '<h1 class="q">Todo al día.</h1><p class="sig">'+frase('Lo siguiente: '+esc(minuscula(sig.nombre))+' a las '+fmtHora(sig.horaActual))+'</p>';
+    } else if (items.length) {
+      var h = items.filter(function(i){ return i.estado === 'completada'; }).length;
+      c = '<h1 class="q">Por hoy no queda nada pendiente.</h1><p class="sig">Registraste '+h+' de '+items.length+' actividades como hechas. Mañana seguimos.</p>';
+    } else if (S.plantillas.length) {
+      c = '<h1 class="q">Hoy no tienes nada programado.</h1><p class="sig">Si quieres, agrega algo para hoy en Agenda.</p>';
+    } else {
+      c = '<h1 class="q">Tu día está libre.</h1><p class="sig">Agrega actividades en Agenda y aparecerán aquí.</p>';
+    }
+  }
+  return '<section class="ahora" data-momento="'+momento()+'">'+c+'</section>';
+}
+function sugerenciaHTML(){
+  if (S.descartadas.__respondidaEl === S.dia.fecha) return '';
+  var s = S.sugerencias[0]; if (!s) return '';
+  if (s.tipo === 'horario') {
+    return '<section class="sugerencia" aria-label="Sugerencia"><p class="sub">Tu horario real</p>'+
+      '<p>'+frase('En tus últimos '+s.muestras+' registros, '+esc(minuscula(s.nombre))+' fue hacia las '+fmtHora(s.nueva))+
+      ' ¿Lo paso de las '+fmtHora(s.actual)+' a las '+fmtHora(s.nueva)+'?</p>'+
+      '<div class="acciones"><button class="btn btn-main" data-a="sug-aceptar" data-id="'+s.plantillaId+'" data-hora="'+s.nueva+'">Sí, cambiar la hora</button>'+
+      '<div class="links"><button class="btn-text" data-a="sug-descartar" data-id="'+s.plantillaId+'">Dejarlo como está</button></div></div></section>';
+  }
+  return '<section class="sugerencia" aria-label="Sugerencia"><p class="sub">Para ajustar</p>'+
+    '<p>En '+s.fallidas+' de los últimos '+s.de+' días, '+esc(minuscula(s.nombre))+' quedó sin hacer o sin responder. A veces es la hora o el día lo que no encaja. ¿Quieres ajustarla?</p>'+
+    '<div class="acciones"><button class="btn btn-main" data-a="tab" data-tab="agenda">Cambiar hora o días</button>'+
+    '<div class="links"><button class="btn-text" data-a="sug-descartar" data-id="'+s.plantillaId+'">Dejarla así</button></div></div></section>';
+}
+function estadoTexto(i){
+  switch (i.estado) {
+    case 'completada': return 'Hecho a las '+fmtHora(i.horaReal);
+    case 'pospuesta': return 'Pospuesto; era a las '+fmtHora(i.horaProgramada);
+    case 'pendiente': return 'Por confirmar';
+    case 'en_curso': return 'En curso';
+    case 'no_realizada': return 'Hoy no';
+    case 'no_confirmada': return 'Sin confirmar';
+    default: return 'Programado';
+  }
+}
+function diaHTML(){
+  var items = Agenda.ordenar(S.dia.items);
+  if (!items.length) return '';
+  return '<h2 class="sec">Tu día</h2><ol class="dia">'+items.map(function(i){
+    var fin = FINALES.has(i.estado);
+    var abierto = S.abierto === i.id && !fin;
+    var horaVis = (i.estado === 'completada' && i.horaReal) ? i.horaReal : i.horaActual;
+    return '<li class="fila e-'+i.estado+'"><span class="hora">'+fmtHora(horaVis)+'</span><span class="punto" aria-hidden="true"></span><div>'+
+      '<button class="fila-btn" data-a="abrir" data-id="'+i.id+'" aria-expanded="'+abierto+'"'+(fin ? ' disabled' : '')+'>'+
+      '<span class="nombre">'+esc(i.nombre)+'</span><span class="estado">'+estadoTexto(i)+'</span></button>'+
+      (abierto ? accionesHTML(i, 'fila') : '')+'</div></li>';
+  }).join('')+'</ol>';
+}
+var ESCALAS = [
+  {k:'animo',    t:'¿Cómo está tu ánimo?',        o:['Bajo','Regular','Bien','Muy bien']},
+  {k:'energia',  t:'¿Cómo está tu energía?',      o:['Baja','Media','Alta']},
+  {k:'hambre',   t:'¿Cómo ha estado tu hambre?',  o:['Poca','Normal','Mucha']},
+  {k:'descanso', t:'¿Cómo dormiste anoche?',      o:['Mal','Regular','Bien']}
+];
+function diarioHTML(){
+  var d = S.diario || {};
+  var hecho = ESCALAS.some(function(e){ return d[e.k]; }) || d.nota;
+  return '<details class="diario" id="diario"'+(S.diarioAbierto ? ' open' : '')+'><summary>Diario de hoy</summary>'+
+    '<p class="ayuda" style="margin-bottom:16px">Opcional. Toca lo que aplique; se guarda solo.</p>'+
+    ESCALAS.map(function(e){
+      return '<fieldset class="escala"><legend>'+e.t+'</legend><div class="segmentos">'+e.o.map(function(o){
+        return '<button data-a="diario" data-k="'+e.k+'" data-v="'+o+'" aria-pressed="'+(d[e.k] === o)+'">'+o+'</button>';
+      }).join('')+'</div></fieldset>';
+    }).join('')+
+    '<div class="campo"><label for="diario-nota">Algo para recordar de hoy</label>'+
+    '<textarea id="diario-nota" data-diario-nota placeholder="Un logro, una dificultad, cómo te sentiste…">'+esc(d.nota || '')+'</textarea>'+
+    '<p class="estado-guardado" id="diario-estado">'+(hecho ? 'Guardado.' : '')+'</p></div></details>';
+}
+
+/* =========================================================
+   VISTAS: PROGRESO
+   ========================================================= */
+function graficaPeso(serie){
+  var datos = serie.slice(-60);
+  if (datos.length < 2) return '';
+  var W = 340, H = 170, ml = 38, mr = 10, mt = 10, mb = 24;
+  var f0 = datos[0].fecha, fN = datos[datos.length-1].fecha, span = Math.max(1, diasEntre(f0, fN));
+  var vals = []; datos.forEach(function(d){ vals.push(d.peso, d.tendencia); });
+  var min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
+  if (max - min < 2) { var c = (max+min)/2; min = c - 1; max = c + 1; }
+  min -= 0.3; max += 0.3;
+  var x = function(f){ return ml + diasEntre(f0, f)/span*(W-ml-mr); };
+  var y = function(v){ return mt + (max-v)/(max-min)*(H-mt-mb); };
+  var g = '';
+  [max-0.3, (max+min)/2, min+0.3].forEach(function(v){
+    g += '<line class="eje" x1="'+ml+'" x2="'+(W-mr)+'" y1="'+y(v).toFixed(1)+'" y2="'+y(v).toFixed(1)+'"/>'+
+         '<text x="'+(ml-6)+'" y="'+(y(v)+4).toFixed(1)+'" text-anchor="end">'+fmtNum(v,1)+'</text>';
+  });
+  var fc = function(f){ return esc(fechaDeKey(f).toLocaleDateString('es-CO',{day:'numeric',month:'short'})); };
+  g += '<text x="'+ml+'" y="'+(H-6)+'">'+fc(f0)+'</text><text x="'+(W-mr)+'" y="'+(H-6)+'" text-anchor="end">'+fc(fN)+'</text>';
+  g += datos.map(function(d){ return '<circle class="punto-peso" cx="'+x(d.fecha).toFixed(1)+'" cy="'+y(d.peso).toFixed(1)+'" r="3"/>'; }).join('');
+  g += '<path class="linea-tend" d="'+datos.map(function(d, k){ return (k ? 'L' : 'M')+x(d.fecha).toFixed(1)+' '+y(d.tendencia).toFixed(1); }).join(' ')+'"/>';
+  return '<p class="leyenda-graf"><span><i></i>Tendencia</span><span><i class="p"></i>Pesajes</span></p>'+
+    '<svg class="grafica" viewBox="0 0 '+W+' '+H+'" role="img" aria-label="Gráfica de peso y tendencia">'+g+'</svg>';
+}
+function semanaHTML(){
+  var hoy = S.dia.fecha, cols = '', tot = 0, hechas = 0;
+  for (var k = 6; k >= 0; k--) {
+    var f = sumarDias(hoy, -k);
+    var items = k === 0 ? S.dia.items : ((S.historial.find(function(d){ return d.fecha === f; }) || {}).items || []);
+    var r = resumenDia(items); tot += r.total; hechas += r.hechas;
+    var pct = r.total ? r.hechas/r.total*100 : 0;
+    cols += '<div class="col"><div class="tubo" title="'+r.hechas+' de '+r.total+'"><i style="height:'+pct.toFixed(0)+'%"></i></div>'+
+      '<span class="'+(k === 0 ? 'hoy' : '')+'">'+DIAS_CORTOS[fechaDeKey(f).getDay()]+'</span></div>';
+  }
+  return '<div class="semana" role="img" aria-label="Actividades hechas por día">'+cols+'</div>'+
+    '<p class="ayuda">'+(tot ? 'En los últimos 7 días registraste como hechas '+hechas+' de '+tot+' actividades.' : 'Aún no hay actividades registradas.')+'</p>';
+}
+function progresoHTML(){
+  var serie = Tendencia.calcular(S.pesos);
+  var ult = serie[serie.length-1];
+  var cambio = Tendencia.cambio(serie, 28);
+  var txtCambio = cambio
+    ? (Math.abs(cambio.valor) < 0.2 ? 'Tu tendencia está estable en las últimas '+Math.max(1, Math.round(cambio.dias/7))+' semanas.'
+       : 'En las últimas '+Math.max(1, Math.round(cambio.dias/7))+' semanas tu tendencia '+(cambio.valor < 0 ? 'bajó ' : 'subió ')+fmtNum(Math.abs(cambio.valor),1)+' kg.')
+    : 'Con dos semanas de pesajes te mostraré cómo va tu tendencia. Un solo día no dice mucho.';
+  var diarios = S.diarios.slice(0, 5);
+  return '<h1 class="titulo">Tu progreso</h1>'+
+    '<section class="bloque" style="margin-top:12px"><h3>Peso</h3>'+
+    (ult ? '<p class="cifra">'+fmtNum(ult.tendencia,1)+' kg</p><p class="ayuda">Tendencia actual. '+txtCambio+'</p>' : '<p class="ayuda">Registra tu peso para empezar a ver tu tendencia.</p>')+
+    graficaPeso(serie)+
+    '<div class="campo" style="margin-top:16px"><label for="nuevo-peso">Peso de hoy (kg)</label>'+
+    '<input id="nuevo-peso" inputmode="decimal" autocomplete="off" placeholder="'+fmtNum(S.perfil.peso,1)+'"></div>'+
+    '<p class="ayuda">Para comparar mejor, pésate en condiciones parecidas, por ejemplo al levantarte.</p>'+
+    '<p class="error" id="peso-error" role="alert"></p>'+
+    '<button class="btn btn-primary btn-wide" data-a="peso-guardar">Guardar peso</button></section>'+
+    '<section class="bloque"><h3>Hábitos de la semana</h3>'+semanaHTML()+'</section>'+
+    '<section class="bloque"><h3>Diario</h3>'+
+    (diarios.length ? '<ul class="registro-diario">'+diarios.map(function(x){
+      var partes = ESCALAS.filter(function(e){ return x.d[e.k]; }).map(function(e){ return e.k === 'animo' ? 'ánimo '+x.d[e.k].toLowerCase() : e.k === 'energia' ? 'energía '+x.d[e.k].toLowerCase() : e.k === 'hambre' ? 'hambre '+x.d[e.k].toLowerCase() : 'dormiste '+x.d[e.k].toLowerCase(); });
+      return '<li><b>'+esc(fechaDeKey(x.fecha).toLocaleDateString('es-CO',{weekday:'long',day:'numeric',month:'short'}))+'</b>'+
+        esc(partes.join(', '))+(x.d.nota ? (partes.length ? '. ' : '')+esc(x.d.nota) : '')+'</li>';
+    }).join('')+'</ul>' : '<p class="ayuda">Cuando uses el diario de Hoy, verás aquí tus últimos días.</p>')+
+    '</section>';
+}
+
+/* =========================================================
+   VISTAS: PLAN, AGENDA, PERFIL
+   ========================================================= */
+function planHTML(){
+  var p = S.perfil, r = Nutricion.plan(p);
+  var out = '<h1 class="titulo">Tu plan de energía</h1>';
+  if (S.recienCreado) out += '<p class="intro">Listo. Estos son tus números de partida; tu agenda del día ya está armada.</p>';
+  r.avisos.forEach(function(a){ out += '<p class="aviso">'+esc(a)+'</p>'; });
+  var getR = Math.round(r.get);
+  if (r.modo === 'supervisado') {
+    out += '<div class="meta-kcal"><span class="num">'+fmtNum(Math.round(r.get/10)*10)+'</span><span class="u">kcal al día</span></div>'+
+           '<p>Es lo que tu cuerpo gasta aproximadamente en un día. No es una meta para bajar de peso.</p>';
+  } else {
+    var sub = r.modo === 'bajar' && r.deficit > 0
+      ? 'Unas '+fmtNum(Math.round(r.deficit))+' kcal menos que tu gasto estimado de '+fmtNum(getR)+' kcal. Un ritmo moderado, pensado para sostenerse.'
+      : 'Igual a tu gasto estimado: la idea es mantener tu peso.';
+    out += '<div class="meta-kcal"><span class="num">'+fmtNum(r.objetivo)+'</span><span class="u">kcal al día</span></div><p>'+sub+'</p>';
+    var kcal = [r.proteina*4, r.grasa*9, r.carbos*4], tot = kcal[0]+kcal[1]+kcal[2] || 1;
+    var filas = [['Proteína', r.proteina, kcal[0]], ['Grasas', r.grasa, kcal[1]], ['Carbohidratos', r.carbos, kcal[2]]];
+    out += '<ul class="macros">'+filas.map(function(f){
+      return '<li><div class="fila-m"><b>'+f[0]+'</b><span>'+fmtNum(f[1])+' g</span></div><div class="barra"><i style="width:'+(f[2]/tot*100).toFixed(1)+'%"></i></div></li>';
+    }).join('')+'</ul>';
+  }
+  var sexoTxt = p.sexo === 'h' ? '+ 5' : '− 161';
+  var factorTxt = String(r.factor).replace('.', ',');
+  out += '<details><summary>Cómo se calcula</summary><ol class="pasos">'+
+    '<li><b>Metabolismo basal</b>, con la ecuación de Mifflin-St Jeor:<span class="formula">10 × '+fmtNum(p.peso,1)+' kg + 6,25 × '+fmtNum(p.estatura)+' cm − 5 × '+p.edad+' años '+sexoTxt+' = '+fmtNum(Math.round(r.tmb))+' kcal</span></li>'+
+    '<li><b>Gasto diario</b>, según tu actividad ('+FACTORES[p.actividad].t.toLowerCase()+'):<span class="formula">'+fmtNum(Math.round(r.tmb))+' × '+factorTxt+' = '+fmtNum(getR)+' kcal</span></li>';
+  if (r.modo === 'bajar') {
+    out += '<li><b>Meta diaria</b>: 20 % menos que tu gasto, sin pasar de 500 kcal de diferencia ni bajar de '+fmtNum(r.piso)+' kcal.<span class="formula">'+fmtNum(getR)+' − '+fmtNum(Math.round(r.deficit))+' ≈ '+fmtNum(r.objetivo)+' kcal</span></li>';
+  }
+  if (r.modo !== 'supervisado') {
+    out += '<li><b>Proteína</b>: 1,6 g por kilo de tu peso de referencia, que es el menor entre tu peso actual y el peso con IMC 25 para tu estatura.<span class="formula">1,6 × '+fmtNum(r.pesoRef,1)+' kg ≈ '+fmtNum(r.proteina)+' g</span></li>'+
+           '<li><b>Grasas</b>: 30 % de las calorías, a 9 kcal por gramo. <b>Carbohidratos</b>: el resto, a 4 kcal por gramo.</li>';
+  }
+  out += '</ol><p class="nota">Tu IMC actual es '+fmtNum(r.imc,1)+'.</p></details>'+
+    '<p class="nota">Son estimaciones orientativas y no reemplazan una evaluación médica o nutricional. El plan usa tu último peso registrado; los cambios de un solo día no lo vuelven a calcular de forma brusca porque la meta solo se mueve unas pocas kilocalorías por kilo.</p>';
+  if (S.recienCreado) out += '<button class="btn btn-primary btn-wide" data-a="tab" data-tab="hoy">Ir a mi día</button>';
+  return out;
+}
+function agendaHTML(){
+  var opts = function(sel){ return Object.keys(TIPOS).map(function(k){ return '<option value="'+k+'"'+(k === sel ? ' selected' : '')+'>'+TIPOS[k].n+'</option>'; }).join(''); };
+  var filas = S.edicion.slice().sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+  var orden = [1,2,3,4,5,6,0];
+  return '<h1 class="titulo">Tu agenda</h1><p class="intro">Los cambios se aplican desde hoy a lo que todavía no ha llegado a su hora.</p>'+
+    filas.map(function(pl){
+      var dias = pl.dias || TODOS_LOS_DIAS;
+      return '<div class="ag-fila"><select data-ag="tipo" data-id="'+pl.id+'" aria-label="Tipo de actividad">'+opts(pl.tipo)+'</select>'+
+        '<input type="time" data-ag="hora" data-id="'+pl.id+'" value="'+pl.hora+'" aria-label="Hora">'+
+        '<input class="nom" type="text" data-ag="nombre" data-id="'+pl.id+'" value="'+esc(pl.nombre)+'" aria-label="Nombre">'+
+        '<div class="dias-sem" role="group" aria-label="Días">'+orden.map(function(d){
+          return '<button data-a="ag-dia" data-id="'+pl.id+'" data-d="'+d+'" aria-pressed="'+(dias.indexOf(d) !== -1)+'" aria-label="'+DIAS_LARGOS[d]+'">'+DIAS_CORTOS[d]+'</button>';
+        }).join('')+'</div>'+
+        '<button class="btn-text quitar peligro" data-a="ag-quitar" data-id="'+pl.id+'">Quitar</button></div>';
+    }).join('')+
+    '<p class="error" id="ag-error" role="alert"></p>'+
+    '<div class="pie"><button class="btn btn-ghost" data-a="ag-add">Añadir actividad</button><button class="btn btn-primary" data-a="ag-guardar">Guardar cambios</button></div>';
+}
+function perfilHTML(){
+  var p = S.perfil, pr = S.prefs;
+  var sel = function(k, ops){ return '<select data-pref="'+k+'" aria-label="'+k+'">'+ops.map(function(o){ return '<option value="'+o[0]+'"'+(pr[k] === o[0] ? ' selected' : '')+'>'+o[1]+'</option>'; }).join('')+'</select>'; };
+  var permiso = permisoNotif();
+  var imp = S.importPendiente;
+  return '<h1 class="titulo">Tu perfil</h1><dl class="datos">'+
+    (p.nombre ? '<dt>Nombre</dt><dd>'+esc(p.nombre)+'</dd>' : '')+
+    '<dt>Edad</dt><dd>'+p.edad+' años</dd><dt>Estatura</dt><dd>'+fmtNum(p.estatura)+' cm</dd>'+
+    '<dt>Peso actual</dt><dd>'+fmtNum(p.peso,1)+' kg</dd><dt>Peso objetivo</dt><dd>'+fmtNum(p.pesoObjetivo,1)+' kg</dd>'+
+    '<dt>Actividad</dt><dd>'+FACTORES[p.actividad].t+'</dd></dl>'+
+    '<button class="btn btn-ghost btn-wide" data-a="editar-perfil">Editar mis datos</button>'+
+
+    '<section class="bloque"><h3>Recordatorios</h3>'+
+    '<div class="ajuste"><label class="interruptor"><input type="checkbox" data-a-cambio="notif"'+(pr.notificaciones && permiso === 'granted' ? ' checked' : '')+(permiso === 'no-disponible' ? ' disabled' : '')+'> Avisos del sistema</label></div>'+
+    (S.avisoPermiso ? '<p class="aviso" style="margin-top:12px">'+esc(S.avisoPermiso)+'</p>' : '')+
+    '<div class="ajuste"><span>Volver a preguntar a los</span>'+sel('intervalo', [[15,'15 min'],[30,'30 min'],[60,'60 min']])+'</div>'+
+    '<div class="ajuste"><span>Repeticiones por actividad</span>'+sel('reavisos', [[0,'Ninguna'],[1,'Una'],[2,'Dos']])+'</div>'+
+    '<div class="ajuste"><span>Máximo de avisos al día</span>'+sel('maxDia', [[6,'6'],[12,'12'],[20,'20']])+'</div>'+
+    '<p class="ayuda" style="margin-top:10px">Los avisos llegan mientras VITALIA esté abierta o en segundo plano en este dispositivo. Para recibirlos con la app cerrada se necesita el servidor de notificaciones de la siguiente fase.</p></section>'+
+
+    '<section class="bloque"><h3>Respaldo</h3>'+
+    '<p class="ayuda">Tus datos se guardan solo en este dispositivo'+(Store.persistente ? '' : ' (ahora mismo, ni eso: este navegador no los conserva)')+'. Descarga un respaldo de vez en cuando o úsalo para pasar tus datos a otro dispositivo. Llevas '+S.totalEventos+' respuestas registradas.</p>'+
+    (imp ? '<p class="aviso" style="margin-top:12px">Este respaldo es del '+esc(new Date(imp.exportado).toLocaleDateString('es-CO',{day:'numeric',month:'long',year:'numeric'}))+'. Importarlo reemplaza todos los datos que tienes ahora en este dispositivo.</p>'+
+      '<div class="pie"><button class="btn btn-ghost" data-a="imp-cancelar">Cancelar</button><button class="btn btn-primary" data-a="imp-confirmar">Reemplazar mis datos</button></div>'
+     : '<div class="pie"><button class="btn btn-ghost" data-a="importar">Importar</button><button class="btn btn-primary" data-a="exportar">Descargar respaldo</button></div>')+
+    '<input type="file" id="archivo-importar" accept="application/json,.json" hidden></section>'+
+
+    '<section class="bloque"><h3>Borrar datos</h3><p class="ayuda" style="margin-bottom:12px">Elimina tu perfil, agenda, registros y diario de este dispositivo.</p>'+
+    '<button class="btn btn-ghost btn-wide peligro" data-a="borrar" style="box-shadow:inset 0 0 0 2px currentColor">'+
+    (S.confirmarBorrado ? 'Toca otra vez para borrar todo' : 'Borrar todos mis datos')+'</button></section>'+
+    '<p class="version">VITALIA '+VERSION+'</p>';
+}
+
+/* ---------- Evaluación inicial ---------- */
+function datosIniciales(){
+  return {nombre:'', edad:'', sexo:'', estatura:'', peso:'', pesoObjetivo:'', actividad:'',
+    horarios:{desayuno:'07:30', almuerzo:'12:30', cena:'19:00', dormir:'22:30'},
+    hidratacion:true, merienda:false, meriendaHora:'16:00', caminata:true, caminataHora:'18:00', caminataMin:20,
+    seguridad:{embarazo:false, lactancia:false, tca:false, medica:false}};
+}
+function getPath(o, path){ return path.split('.').reduce(function(a,k){ return a == null ? a : a[k]; }, o); }
+function setPath(o, path, v){ var ks = path.split('.'); var last = ks.pop(); ks.reduce(function(a,k){ return a[k]; }, o)[last] = v; }
+function campo(path, label, attrs, ayuda){
+  var v = getPath(S.onboarding.datos, path);
+  return '<div class="campo"><label for="f-'+path+'">'+label+'</label><input id="f-'+path+'" data-campo="'+path+'" value="'+esc(v)+'" '+(attrs || '')+'>'+(ayuda ? '<p class="ayuda">'+ayuda+'</p>' : '')+'</div>';
+}
+function radio(path, val, titulo, desc){
+  var v = getPath(S.onboarding.datos, path);
+  return '<label class="opcion"><input type="radio" name="'+path+'" data-campo="'+path+'" value="'+val+'"'+(v === val ? ' checked' : '')+'><div><b>'+titulo+'</b>'+(desc ? '<span>'+desc+'</span>' : '')+'</div></label>';
+}
+function check(path, titulo, desc){
+  var v = getPath(S.onboarding.datos, path);
+  return '<label class="opcion"><input type="checkbox" data-campo="'+path+'"'+(v ? ' checked' : '')+'><div><b>'+titulo+'</b>'+(desc ? '<span>'+desc+'</span>' : '')+'</div></label>';
+}
+var PASOS = {
+  sobre: {t:'Empecemos por ti', i:'Con estos datos VITALIA calcula tu punto de partida. Puedes cambiarlos cuando quieras.',
+    html:function(){ return campo('nombre','¿Cómo te llamo?','type="text" autocomplete="given-name"','Opcional.')+
+      campo('edad','Edad','inputmode="numeric" autocomplete="off"')+
+      '<div class="campo"><span class="leyenda">Sexo para la ecuación de metabolismo</span><p class="ayuda">La fórmula de Mifflin-St Jeor usa esta variable para estimar tu gasto.</p></div>'+
+      radio('sexo','m','Mujer')+radio('sexo','h','Hombre'); },
+    validar:function(d){ var e = num(d.edad);
+      if (!(e > 0)) return 'Escribe tu edad en años.';
+      if (e < 18) return 'VITALIA está pensada para personas adultas. Si tienes menos de 18 años, habla de tus objetivos con tu familia y un profesional de la salud.';
+      if (e > 100) return 'Revisa la edad: debe estar entre 18 y 100 años.';
+      if (!d.sexo) return 'Elige la opción que usará la ecuación.'; return null; }},
+  medidas: {t:'Tus medidas', i:'Usa números aproximados si no los tienes exactos; podrás actualizarlos.',
+    html:function(){ return '<div class="par">'+campo('estatura','Estatura (cm)','inputmode="numeric" autocomplete="off" placeholder="165"')+
+      campo('peso','Peso actual (kg)','inputmode="decimal" autocomplete="off" placeholder="72,5"')+'</div>'+
+      campo('pesoObjetivo','Peso objetivo (kg)','inputmode="decimal" autocomplete="off"','El peso al que te gustaría llegar con el tiempo.'); },
+    validar:function(d){ var h = num(d.estatura), p = num(d.peso), o = num(d.pesoObjetivo);
+      if (!(h >= 120 && h <= 230)) return 'Escribe tu estatura en centímetros, entre 120 y 230.';
+      if (!(p >= 30 && p <= 300)) return 'Escribe tu peso en kilos, entre 30 y 300.';
+      if (!(o >= 30 && o <= 300)) return 'Escribe tu peso objetivo en kilos, entre 30 y 300.'; return null; }},
+  actividad: {t:'¿Qué tanto te mueves?', i:'Piensa en una semana normal, no en la mejor.',
+    html:function(){ return Object.keys(FACTORES).map(function(k){ return radio('actividad', k, FACTORES[k].t, FACTORES[k].d); }).join(''); },
+    validar:function(d){ return d.actividad ? null : 'Elige la opción que más se parezca a tu semana.'; }},
+  horarios: {t:'Tu día normal', i:'Con esto armo tu agenda. Si no aciertas, VITALIA irá ajustándose a tus horarios reales.',
+    html:function(){ var d = S.onboarding.datos;
+      return '<div class="par">'+campo('horarios.desayuno','Desayuno','type="time"')+campo('horarios.almuerzo','Almuerzo','type="time"')+
+        campo('horarios.cena','Cena','type="time"')+campo('horarios.dormir','Ir a dormir','type="time"')+'</div>'+
+        check('hidratacion','Recordarme tomar agua','Dos recordatorios: a media mañana y a media tarde.')+
+        check('merienda','Incluir una merienda en la tarde')+
+        (d.merienda ? campo('meriendaHora','Hora de la merienda','type="time"') : '')+
+        check('caminata','Incluir una caminata diaria')+
+        (d.caminata ? '<div class="par">'+campo('caminataHora','Hora de la caminata','type="time"')+campo('caminataMin','Minutos','inputmode="numeric"')+'</div>' : ''); },
+    validar:function(d){ var hs = [d.horarios.desayuno, d.horarios.almuerzo, d.horarios.cena, d.horarios.dormir];
+      if (d.merienda) hs.push(d.meriendaHora);
+      if (d.caminata) { hs.push(d.caminataHora); var m = num(d.caminataMin); if (!(m >= 5 && m <= 180)) return 'La caminata debe durar entre 5 y 180 minutos.'; }
+      if (hs.some(function(h){ return !/^\d{2}:\d{2}$/.test(h || ''); })) return 'Completa todas las horas.'; return null; }},
+  seguridad: {t:'Antes de calcular', i:'Algunas situaciones necesitan acompañamiento profesional. Si marcas alguna, VITALIA no te propondrá comer menos y te sugerirá definir tu objetivo con un especialista.',
+    html:function(){ return check('seguridad.embarazo','Estoy en embarazo')+check('seguridad.lactancia','Estoy lactando')+
+      check('seguridad.tca','Tengo o he tenido un trastorno de la conducta alimentaria','Por ejemplo anorexia, bulimia o atracones.')+
+      check('seguridad.medica','Tengo una condición médica en tratamiento','Por ejemplo diabetes con medicación, enfermedad renal, cardíaca o de tiroides, o tomo medicamentos que afectan el peso.')+
+      '<p class="ayuda">Esta información se guarda solo en tu dispositivo.</p>'; },
+    validar:function(){ return null; }}
+};
+function pasosActivos(){ return S.onboarding.edicion ? ['sobre','medidas','actividad','seguridad'] : ['sobre','medidas','actividad','horarios','seguridad']; }
+function onboardingHTML(){
+  var ob = S.onboarding, lista = pasosActivos(), clave = lista[ob.paso], P = PASOS[clave];
+  var ultimo = ob.paso === lista.length - 1;
+  return '<p class="paso">Paso '+(ob.paso+1)+' de '+lista.length+'</p><div class="progreso" aria-hidden="true"><i style="width:'+((ob.paso+1)/lista.length*100)+'%"></i></div>'+
+    '<h1 class="titulo">'+P.t+'</h1><p class="intro">'+P.i+'</p>'+P.html()+
+    '<p class="error" role="alert">'+esc(ob.error || '')+'</p>'+
+    '<div class="pie">'+(ob.paso > 0 ? '<button class="btn btn-ghost" data-a="ob-atras">Atrás</button>' : (ob.edicion ? '<button class="btn btn-ghost" data-a="ob-cancelar">Cancelar</button>' : ''))+
+    '<button class="btn btn-primary'+(ob.paso === 0 && !ob.edicion ? ' solo' : '')+'" data-a="ob-sig">'+(ultimo ? (ob.edicion ? 'Guardar y recalcular' : 'Calcular mi plan') : 'Continuar')+'</button></div>'+
+    (ob.paso === 0 && !ob.edicion ? '<p class="ayuda" style="margin-top:22px">¿Ya usabas VITALIA en otro dispositivo? <button class="btn-text" data-a="importar">Importar un respaldo</button></p><input type="file" id="archivo-importar" accept="application/json,.json" hidden>'+
+      (S.importPendiente ? '<p class="aviso">Respaldo listo para importar. <button class="btn-text" data-a="imp-confirmar">Importar ahora</button></p>' : '') : '');
+}
+async function finalizarOnboarding(){
+  var d = S.onboarding.datos, edicion = S.onboarding.edicion;
+  var previo = S.perfil;
+  var perfil = {nombre:d.nombre.trim(), edad:Math.round(num(d.edad)), sexo:d.sexo, estatura:num(d.estatura), peso:num(d.peso),
+    pesoObjetivo:num(d.pesoObjetivo), actividad:d.actividad, seguridad:Object.assign({}, d.seguridad),
+    creado:(previo && previo.creado) || hoyKey()};
+  S.perfil = perfil; await Store.set('perfil', perfil);
+  if (!previo || previo.peso !== perfil.peso) await guardarPeso(perfil.peso);
+  if (!edicion) { S.plantillas = plantillasDesde(d); await Store.set('plantillas', S.plantillas); }
+  S.onboarding = null;
+  await prepararDia();
+  S.recienCreado = !edicion; S.tab = 'plan';
+  if (edicion) mostrarToast('Datos actualizados y plan recalculado.');
+  render(); iniciarReloj(); window.scrollTo(0,0);
+}
+async function guardarPeso(p){
+  var hoy = hoyKey();
+  S.pesos = S.pesos.filter(function(x){ return x.fecha !== hoy; });
+  S.pesos.push({fecha:hoy, peso:p});
+  await Store.set('pesos', S.pesos);
+}
+
+/* ---------- Respaldo ---------- */
+async function exportar(){
+  var datos = await Store.exportar();
+  var texto = JSON.stringify(datos, null, 2);
+  var nombre = 'vitalia-respaldo-'+hoyKey()+'.json';
+  var blob = new Blob([texto], {type:'application/json'});
+  if (S.descargas) {
+    try { await S.descargas.save({filename:nombre, data:blob}); mostrarToast('Respaldo guardado.'); }
+    catch (e) { if (!e || e.code !== 'declined') mostrarToast('No se pudo guardar el respaldo desde aquí.'); }
+    renderToast(); return;
+  }
+  var url = URL.createObjectURL(blob), a = document.createElement('a');
+  a.href = url; a.download = nombre; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(function(){ URL.revokeObjectURL(url); }, 2000);
+  mostrarToast('Respaldo descargado: '+nombre); renderToast();
+}
+async function leerImportacion(archivo){
+  try {
+    var datos = JSON.parse(await archivo.text());
+    if (!datos || datos.app !== 'VITALIA' || typeof datos.kv !== 'object' || !datos.kv.perfil) throw new Error('formato');
+    S.importPendiente = datos;
+  } catch (e) { S.importPendiente = null; mostrarToast('Ese archivo no es un respaldo de VITALIA.'); }
+  render();
+}
+async function confirmarImportacion(){
+  var datos = S.importPendiente; if (!datos) return;
+  await Store.importar(datos);
+  S.importPendiente = null; S.onboarding = null;
+  await cargar();
+  mostrarToast('Respaldo importado.'); S.tab = 'hoy'; render(); window.scrollTo(0,0);
+}
+
+/* =========================================================
+   RENDER Y EVENTOS
+   ========================================================= */
+function navHTML(){
+  var t = [['hoy','Hoy'],['agenda','Agenda'],['progreso','Progreso'],['plan','Plan'],['perfil','Perfil']];
+  return '<div class="in">'+t.map(function(x){ return '<button data-a="tab" data-tab="'+x[0]+'"'+(S.tab === x[0] ? ' aria-current="page"' : '')+'>'+x[1]+'</button>'; }).join('')+'</div>';
+}
+function render(){
+  var app = $('#app'), nav = $('#nav');
+  if (S.onboarding) { nav.hidden = true; app.innerHTML = bannerHTML()+onboardingHTML(); renderToast(); return; }
+  nav.hidden = false; nav.innerHTML = navHTML();
+  var v = '';
+  if (S.tab === 'hoy') v = cabeceraHTML()+heroHTML()+sugerenciaHTML()+diaHTML()+diarioHTML();
+  else if (S.tab === 'plan') v = planHTML();
+  else if (S.tab === 'agenda') v = agendaHTML();
+  else if (S.tab === 'progreso') v = progresoHTML();
+  else v = perfilHTML();
+  app.innerHTML = bannerHTML()+v;
+  renderToast();
+}
+async function guardarDiario(){ await Store.set('diario:'+S.dia.fecha, S.diario); }
+var notaTimer = null;
+
+document.addEventListener('click', async function(e){
+  var b = e.target.closest('[data-a]'); if (!b) return;
+  var a = b.dataset.a, id = b.dataset.id;
+  if (a !== 'borrar') S.confirmarBorrado = false;
+  switch (a) {
+    case 'tab':
+      if (b.dataset.tab === 'agenda') S.edicion = JSON.parse(JSON.stringify(S.plantillas));
+      if (b.dataset.tab !== 'plan') S.recienCreado = false;
+      S.tab = b.dataset.tab; S.abierto = S.posponerDe = S.horaDe = null; S.importPendiente = null;
+      render(); window.scrollTo(0,0); break;
+    case 'abrir': S.abierto = S.abierto === id ? null : id; S.posponerDe = S.horaDe = null; render(); break;
+    case 'hacer': await accion(id, b.dataset.e); break;
+    case 'posponer-abrir': S.posponerDe = id; S.horaDe = null; render(); break;
+    case 'posponer': await accion(id, 'pospuesta', {min:Number(b.dataset.min)}); break;
+    case 'hora-abrir': S.horaDe = id; S.posponerDe = null; render(); break;
+    case 'hora-guardar': {
+      var inp = document.getElementById('hora-'+b.dataset.ctx+'-'+id);
+      var v = inp && inp.value;
+      if (!v) return;
+      if (aMin(v) > ahoraMin()) { mostrarToast('Esa hora todavía no ha llegado. Elige una anterior.'); renderToast(); return; }
+      await accion(id, 'completada', {hora:v}); break;
+    }
+    case 'cancelar': S.posponerDe = S.horaDe = null; render(); break;
+    case 'deshacer': await deshacer(); break;
+    case 'sug-aceptar': {
+      var pl = S.plantillas.find(function(x){ return x.id === id; }); if (!pl) return;
+      pl.hora = b.dataset.hora; await Store.set('plantillas', S.plantillas);
+      S.descartadas.__respondidaEl = S.dia.fecha; await Store.set('descartadas', S.descartadas);
+      S.dia.items = Agenda.sincronizar(S.dia.items, S.plantillas, S.dia.fecha, null);
+      await guardarDia(); calcularSugerencias();
+      mostrarToast(frase('Listo: '+minuscula(pl.nombre)+' ahora a las '+fmtHora(pl.hora))); render(); break;
+    }
+    case 'sug-descartar':
+      S.descartadas[id] = S.dia.fecha; S.descartadas.__respondidaEl = S.dia.fecha; await Store.set('descartadas', S.descartadas);
+      calcularSugerencias(); render(); break;
+    case 'diario': {
+      var k = b.dataset.k, val = b.dataset.v;
+      S.diario[k] = S.diario[k] === val ? null : val;
+      await guardarDiario(); render(); break;
+    }
+    case 'ob-sig': {
+      var ob = S.onboarding, lista = pasosActivos();
+      var err = PASOS[lista[ob.paso]].validar(ob.datos);
+      if (err) { ob.error = err; render(); return; }
+      ob.error = null;
+      if (ob.paso === lista.length - 1) { await finalizarOnboarding(); return; }
+      ob.paso++; render(); window.scrollTo(0,0); break;
+    }
+    case 'ob-atras': S.onboarding.paso--; S.onboarding.error = null; render(); window.scrollTo(0,0); break;
+    case 'ob-cancelar': S.onboarding = null; render(); break;
+    case 'editar-perfil': {
+      var p = S.perfil, d = datosIniciales();
+      Object.assign(d, {nombre:p.nombre, edad:String(p.edad), sexo:p.sexo, estatura:String(p.estatura).replace('.',','),
+        peso:String(p.peso).replace('.',','), pesoObjetivo:String(p.pesoObjetivo).replace('.',','), actividad:p.actividad,
+        seguridad:Object.assign({}, p.seguridad)});
+      S.onboarding = {paso:0, datos:d, edicion:true}; render(); window.scrollTo(0,0); break;
+    }
+    case 'peso-guardar': {
+      var val2 = num($('#nuevo-peso').value);
+      if (!(val2 >= 30 && val2 <= 300)) { $('#peso-error').textContent = 'Escribe un peso entre 30 y 300 kg.'; return; }
+      S.perfil.peso = val2; await Store.set('perfil', S.perfil); await guardarPeso(val2);
+      mostrarToast('Peso guardado.'); render(); break;
+    }
+    case 'ag-add': S.edicion.push({id:uid(), tipo:'personal', nombre:'Nueva actividad', hora:deMin(Math.ceil((ahoraMin()+60)/15)*15), dias:TODOS_LOS_DIAS.slice()}); render(); break;
+    case 'ag-quitar': S.edicion = S.edicion.filter(function(x){ return x.id !== id; }); render(); break;
+    case 'ag-dia': {
+      var pl2 = S.edicion.find(function(x){ return x.id === id; }); if (!pl2) return;
+      var dd = Number(b.dataset.d), dias = (pl2.dias || TODOS_LOS_DIAS).slice();
+      var idx = dias.indexOf(dd);
+      if (idx === -1) dias.push(dd); else if (dias.length > 1) dias.splice(idx, 1);
+      else { $('#ag-error').textContent = 'Cada actividad necesita al menos un día. Si no la quieres, usa Quitar.'; return; }
+      pl2.dias = dias.sort(); render(); break;
+    }
+    case 'ag-guardar': {
+      if (S.edicion.some(function(x){ return !x.nombre.trim(); })) { $('#ag-error').textContent = 'Cada actividad necesita un nombre.'; return; }
+      if (S.edicion.some(function(x){ return !/^\d{2}:\d{2}$/.test(x.hora); })) { $('#ag-error').textContent = 'Revisa las horas: todas deben estar completas.'; return; }
+      S.plantillas = S.edicion.map(function(x){ return Object.assign({}, x, {nombre:x.nombre.trim()}); }).sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+      await Store.set('plantillas', S.plantillas);
+      S.dia.items = Agenda.sincronizar(S.dia.items, S.plantillas, S.dia.fecha, ahoraMin() - 30);
+      await guardarDia(); calcularSugerencias(); await tick(false);
+      S.edicion = JSON.parse(JSON.stringify(S.plantillas));
+      mostrarToast('Cambios guardados.'); render(); break;
+    }
+    case 'exportar': await exportar(); break;
+    case 'importar': { var f = document.getElementById('archivo-importar'); if (f) f.click(); break; }
+    case 'imp-cancelar': S.importPendiente = null; render(); break;
+    case 'imp-confirmar': await confirmarImportacion(); break;
+    case 'borrar':
+      if (!S.confirmarBorrado) { S.confirmarBorrado = true; render(); return; }
+      await Store.borrarTodo();
+      Object.assign(S, {perfil:null, plantillas:[], pesos:[], dia:null, historial:[], diarios:[], diario:{}, sugerencias:[], descartadas:{},
+        prefs:Object.assign({}, Recordatorios.PREDETERMINADO), tab:'hoy', totalEventos:0, confirmarBorrado:false,
+        onboarding:{paso:0, datos:datosIniciales()}});
+      ocultarToast(); render(); window.scrollTo(0,0); break;
+  }
+});
+function alCambiar(e){
+  var t = e.target;
+  if (t.id === 'archivo-importar' && e.type === 'change' && t.files && t.files[0]) { leerImportacion(t.files[0]); return; }
+  if (t.dataset.campo && S.onboarding) {
+    var path = t.dataset.campo;
+    var v = t.type === 'checkbox' ? t.checked : t.value;
+    setPath(S.onboarding.datos, path, v);
+    if (t.type === 'checkbox' && (path === 'merienda' || path === 'caminata') && e.type === 'change') render();
+  }
+  if (t.dataset.ag && S.edicion) {
+    var pl = S.edicion.find(function(x){ return x.id === t.dataset.id; }); if (!pl) return;
+    if (t.dataset.ag === 'tipo') {
+      if (e.type !== 'change') return;
+      var eraDefecto = Object.keys(TIPOS).some(function(k){ return TIPOS[k].n === pl.nombre; }) || pl.nombre === 'Nueva actividad';
+      pl.tipo = t.value;
+      if (eraDefecto) { pl.nombre = TIPOS[t.value].n; render(); }
+    } else pl[t.dataset.ag] = t.value;
+  }
+  if (t.dataset.pref && e.type === 'change') { S.prefs[t.dataset.pref] = Number(t.value); Store.set('prefs', S.prefs); }
+  if (t.dataset.aCambio === 'notif' && e.type === 'change') activarNotificaciones(t.checked);
+  if (t.hasAttribute('data-diario-nota')) {
+    S.diario.nota = t.value;
+    clearTimeout(notaTimer);
+    notaTimer = setTimeout(async function(){ await guardarDiario(); var s = document.getElementById('diario-estado'); if (s) s.textContent = 'Guardado.'; }, 600);
+  }
+}
+document.addEventListener('input', alCambiar);
+document.addEventListener('change', alCambiar);
+document.addEventListener('toggle', function(e){ if (e.target.id === 'diario') S.diarioAbierto = e.target.open; }, true);
+document.addEventListener('keydown', function(e){
+  if (e.key === 'Enter' && e.target.id === 'nuevo-peso') { e.preventDefault(); document.querySelector('[data-a="peso-guardar"]').click(); }
+});
+
+/* =========================================================
+   ARRANQUE
+   ========================================================= */
+async function cargar(){
+  S.perfil = await Store.get('perfil') || null;
+  S.plantillas = (await Store.get('plantillas') || []).map(function(p){ return Object.assign({dias:TODOS_LOS_DIAS.slice()}, p); });
+  S.pesos = await Store.get('pesos') || [];
+  S.prefs = Object.assign({}, Recordatorios.PREDETERMINADO, await Store.get('prefs') || {});
+  S.descartadas = await Store.get('descartadas') || {};
+  S.totalEventos = await Store.contarEventos();
+  if (!S.perfil) { S.onboarding = {paso:0, datos:datosIniciales()}; return; }
+  await prepararDia();
+}
+(async function iniciar(){
+  await Store.abrir();
+  await cargar();
+  render();
+  if (S.perfil) iniciarReloj();
+
+  // Acción llegada desde una notificación (?id=...&accion=...)
+  var q = new URLSearchParams(location.search);
+  if (q.get('id') && q.get('accion') && S.perfil) { await accionExterna(q.get('id'), q.get('accion')); history.replaceState(null, '', location.pathname); }
+
+  if ('serviceWorker' in navigator && !window.VITALIA_PORTABLE && /^https?:$/.test(location.protocol)) {
+    navigator.serviceWorker.register('sw.js').catch(function(){});
+    navigator.serviceWorker.addEventListener('message', function(e){
+      if (e.data && e.data.tipo === 'accion') accionExterna(e.data.id, e.data.accion);
+    });
+  }
+  // Dentro de claude.ai, las descargas pasan por la capacidad «downloads».
+  if (window.claude && typeof window.claude.use === 'function') {
+    window.claude.use('downloads').then(function(d){ S.descargas = d; }).catch(function(){});
+  }
+})();
