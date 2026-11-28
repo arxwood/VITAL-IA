@@ -3,7 +3,7 @@
    recordatorios) y seguimiento. Sin interfaz ni almacenamiento:
    todo se comprueba con pruebas/nucleo.test.js. */
 'use strict';
-var VERSION = '1.0.0';
+var VERSION = '1.2.0';
 
 /* ---------- Utilidades ---------- */
 var pad = function(n){ return String(n).padStart(2,'0'); };
@@ -292,3 +292,225 @@ function plantillasDesde(d){
   if (d.caminata) add('caminata', d.caminataHora, 'Caminata de '+d.caminataMin+' minutos');
   return p.sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
 }
+
+var fmtDur = function(ms){ var m = Math.max(0, Math.round(ms/60000)); var h = Math.floor(m/60); m = m % 60; return h ? h+' h'+(m ? ' '+pad(m)+' min' : '') : m+' min'; };
+var hhmmDeMs = function(ms){ var d = new Date(ms); return pad(d.getHours())+':'+pad(d.getMinutes()); };
+
+/* ---------- Ayuno intermitente (alimentación con horario restringido) ----------
+   El ayuno no cambia la meta de calorías: reduce las horas en que se come,
+   lo que para muchas personas facilita cumplirla. */
+var NIVELES_AYUNO = {
+  '12:12': {h:12, t:'12:12', d:'12 horas de ayuno, casi todas mientras duermes. El punto de partida recomendado.'},
+  '14:10': {h:14, t:'14:10', d:'14 horas de ayuno y una ventana de 10 horas para comer.'},
+  '16:8':  {h:16, t:'16:8',  d:'16 horas de ayuno y una ventana de 8 horas. Solo si los niveles anteriores te resultaron cómodos.'}
+};
+var ORDEN_AYUNO = ['12:12','14:10','16:8'];
+var COMIDAS = ['desayuno','almuerzo','merienda','cena'];
+var HORA_MS = 3600000;
+
+var Ayuno = {
+  REGLAS: {toleranciaMin:15, cierreHoras:24, evaluarDias:7, minSesiones:5, minCompletosSubir:5, maxRotosBajar:3,
+           hambreAltaBajar:3, hambreAltaMaxSubir:1, finMin:'13:00', finMax:'23:00', separacionComidas:120, margenCierre:30},
+  /* Situaciones en las que VITALIA no propone ayuno sin acompañamiento profesional. */
+  CONDICIONES: [
+    {k:'diabetes',     t:'Tengo diabetes y uso insulina u otro medicamento para bajar el azúcar'},
+    {k:'hipoglucemia', t:'He tenido bajones de azúcar, desmayos o mareos frecuentes'},
+    {k:'medicamento',  t:'Tomo un medicamento que debo tomar con comida a horas fijas'},
+    {k:'organos',      t:'Tuve una cirugía bariátrica o tengo enfermedad renal o hepática'},
+    {k:'mayor',        t:'Tengo 70 años o más y he perdido peso o fuerza sin buscarlo'}
+  ],
+  SEGURIDAD: 'Si sientes mareo, temblor, sudor frío o debilidad fuerte, come algo de inmediato: tu bienestar va primero.',
+
+  elegible: function(p){
+    var m = [], s = p.seguridad || {};
+    ['embarazo','lactancia','tca','medica'].forEach(function(k){ if (s[k]) m.push(k); });
+    if (Nutricion.imc(p.peso, p.estatura) < 18.5) m.push('imc');
+    if (p.edad < 18) m.push('edad');
+    return {ok:m.length === 0, motivos:m};
+  },
+  ventana: function(cfg){ var h = NIVELES_AYUNO[cfg.nivel].h; return {inicio:deMin(aMin(cfg.fin) - (24 - h)*60), fin:cfg.fin}; },
+  finValido: function(fin){ return /^\d{2}:\d{2}$/.test(fin || '') && aMin(fin) >= aMin(this.REGLAS.finMin) && aMin(fin) <= aMin(this.REGLAS.finMax); },
+
+  /* Acomoda las comidas dentro de la ventana. Lo que queda antes se mueve a la
+     apertura; lo que queda tarde, a media hora antes del cierre. Si una comida
+     movida queda a menos de 2 horas de otra, se propone quitarla. */
+  ajustarComidas: function(plantillas, cfg){
+    var R = this.REGLAS, v = this.ventana(cfg), I = aMin(v.inicio), F = aMin(v.fin) - R.margenCierre;
+    var copia = plantillas.map(function(p){ return Object.assign({}, p); });
+    var comidas = copia.filter(function(p){ return COMIDAS.indexOf(p.tipo) !== -1; });
+    comidas.forEach(function(p){
+      var h = aMin(p.hora), n = h < I ? I : (h > F ? F : h);
+      p._movida = n !== h; p._de = p.hora; p.hora = deMin(n);
+    });
+    comidas.sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+    var quitar = new Set(), kept = [];
+    var comparten = function(a, b){ return (a.dias || TODOS_LOS_DIAS).some(function(d){ return (b.dias || TODOS_LOS_DIAS).indexOf(d) !== -1; }); };
+    comidas.forEach(function(c){
+      var last = kept[kept.length-1];
+      if (last && comparten(last, c) && aMin(c.hora) - aMin(last.hora) < R.separacionComidas && (last._movida || c._movida)) {
+        if (last._movida) { quitar.add(last.id); kept[kept.length-1] = c; } else quitar.add(c.id);
+      } else kept.push(c);
+    });
+    var cambios = [];
+    comidas.forEach(function(c){
+      if (quitar.has(c.id)) cambios.push({id:c.id, nombre:c.nombre, accion:'quitar', de:c._de});
+      else if (c._movida) cambios.push({id:c.id, nombre:c.nombre, accion:'mover', de:c._de, a:c.hora});
+    });
+    var nuevas = copia.filter(function(p){ return !quitar.has(p.id); })
+      .map(function(p){ delete p._movida; delete p._de; return p; })
+      .sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+    return {plantillas:nuevas, cambios:cambios, ventana:v};
+  },
+
+  /* Sesiones: el ayuno empieza y termina solo cuando la persona lo confirma. */
+  nueva: function(cfg, fecha, inicioMs){
+    return {id:uid(), fecha:fecha, nivel:cfg.nivel, objetivoH:NIVELES_AYUNO[cfg.nivel].h, inicio:inicioMs, fin:null, estado:'en_curso', avisoListo:false};
+  },
+  omitida: function(cfg, fecha){ return {id:uid(), fecha:fecha, nivel:cfg.nivel, objetivoH:NIVELES_AYUNO[cfg.nivel].h, inicio:null, fin:null, estado:'omitido'}; },
+  enCurso: function(ses){ for (var k = ses.length-1; k >= 0; k--) if (ses[k].estado === 'en_curso') return ses[k]; return null; },
+  cerrar: function(s, finMs){
+    if (!s || s.estado !== 'en_curso' || finMs < s.inicio) return false;
+    s.fin = finMs;
+    s.estado = (finMs - s.inicio) >= s.objetivoH*HORA_MS - this.REGLAS.toleranciaMin*60000 ? 'completado' : 'roto';
+    return true;
+  },
+  /* Un ayuno que nadie cerró en 24 horas queda «sin confirmar», no «completo». */
+  vencer: function(ses, ahoraMs){
+    var R = this.REGLAS, c = [];
+    ses.forEach(function(s){ if (s.estado === 'en_curso' && ahoraMs - s.inicio > R.cierreHoras*HORA_MS) { s.estado = 'no_confirmado'; c.push(s); } });
+    return c;
+  },
+  progreso: function(s, ahoraMs){
+    var obj = s.objetivoH*HORA_MS, t = Math.max(0, ahoraMs - s.inicio);
+    return {transcurrido:t, restante:Math.max(0, obj - t), pct:Math.min(1, t/obj), finPrevisto:s.inicio + obj};
+  },
+  estado: function(cfg, ses, ahoraMs, fecha, ahoraM){
+    if (!cfg || !cfg.activo) return {modo:'inactivo'};
+    var s = this.enCurso(ses);
+    if (s) { var p = this.progreso(s, ahoraMs); return {modo:p.pct >= 1 ? 'listo' : 'en_curso', sesion:s, prog:p}; }
+    var v = this.ventana(cfg);
+    var deHoy = ses.filter(function(x){ return x.fecha === fecha; }).pop() || null;
+    var anterior = ses.filter(function(x){ return x.estado === 'completado' || x.estado === 'roto'; }).pop() || null;
+    if (!deHoy && ahoraM >= aMin(v.fin)) return {modo:'iniciar', ventana:v};
+    return {modo:'ventana', ventana:v, deHoy:deHoy, anterior:anterior};
+  },
+  guia: function(e){
+    if (e.modo === 'iniciar') return 'Desde tu última comida, solo agua, café o té sin azúcar.';
+    if (e.modo === 'listo') return 'Ya puedes comer. Rompe el ayuno con proteína (huevos, pollo, pescado, queso campesino, kumis o yogur natural) y verduras, y come despacio.';
+    if (e.modo === 'en_curso') {
+      if (e.prog.transcurrido < 2*HORA_MS) return 'Agua, café o té sin azúcar están permitidos. Nada con calorías hasta que abra tu ventana.';
+      if (e.prog.restante <= 2*HORA_MS) return 'Ya casi. Decide desde ahora tu primera comida: proteína y verduras primero.';
+      return 'Si aparece el hambre, suele pasar en 15 a 20 minutos. Un vaso de agua ayuda.';
+    }
+    return null;
+  },
+  /* Progresión: sube un nivel si los ayunos se completan sin hambre alta;
+     baja si se rompen a menudo o el diario muestra mucha hambre. */
+  evaluarNivel: function(ses, diarios, cfg, hoy){
+    var R = this.REGLAS;
+    var enVentana = function(f){ var n = diasEntre(f, hoy); return n > 0 && n <= R.evaluarDias; };
+    var rec = ses.filter(function(s){ return s.nivel === cfg.nivel && (s.estado === 'completado' || s.estado === 'roto') && enVentana(s.fecha); });
+    if (rec.length < R.minSesiones) return null;
+    var comp = rec.filter(function(s){ return s.estado === 'completado'; }).length, rotos = rec.length - comp;
+    var hambre = (diarios || []).filter(function(d){ return enVentana(d.fecha) && d.d && d.d.hambre === 'Mucha'; }).length;
+    var idx = ORDEN_AYUNO.indexOf(cfg.nivel);
+    if (rotos >= R.maxRotosBajar || hambre >= R.hambreAltaBajar) {
+      if (idx > 0) return {tipo:'ayuno-bajar', de:cfg.nivel, a:ORDEN_AYUNO[idx-1], rotos:rotos, hambre:hambre, total:rec.length};
+      return {tipo:'ayuno-pausa', rotos:rotos, hambre:hambre, total:rec.length};
+    }
+    if (comp >= R.minCompletosSubir && hambre <= R.hambreAltaMaxSubir && idx < ORDEN_AYUNO.length-1)
+      return {tipo:'ayuno-subir', de:cfg.nivel, a:ORDEN_AYUNO[idx+1], completos:comp, total:rec.length};
+    return null;
+  }
+};
+
+/* ---------- Guía: qué hacer en cada momento ---------- */
+var Guia = {
+  /* Reparto de las calorías del día entre comidas (el almuerzo pesa un poco más, como es costumbre en Colombia). */
+  PESOS: {desayuno:1, almuerzo:1.2, cena:1, merienda:0.5},
+  metaComida: function(item, items, plan){
+    var P = this.PESOS;
+    if (!plan || plan.modo === 'supervisado' || !P[item.tipo]) return null;
+    var comidas = items.filter(function(i){ return P[i.tipo] && i.estado !== 'no_realizada'; });
+    var total = comidas.reduce(function(s, i){ return s + P[i.tipo]; }, 0) || P[item.tipo];
+    var f = P[item.tipo]/total;
+    return {kcal:Math.round(plan.objetivo*f/10)*10, proteina:Math.round(plan.proteina*f/5)*5};
+  },
+  CONSEJOS: {
+    desayuno:    'Incluye proteína, como huevos, queso campesino o kumis natural, y acompáñala con fruta o una arepa pequeña.',
+    almuerzo:    'Arma el plato así: la mitad verduras, un cuarto proteína y un cuarto arroz, papa, yuca, plátano o arepa.',
+    cena:        'El mismo plato que al almuerzo, un poco más pequeño: la mitad verduras, un cuarto proteína y un cuarto de acompañante.',
+    merienda:    'Algo con proteína: yogur o kumis natural, queso con una fruta o un huevo cocido.',
+    hidratacion: 'Un vaso grande, unos 250 ml.',
+    caminata:    'A un paso en el que puedas hablar pero no cantar.',
+    ejercicio:   'Calienta 5 minutos suave antes de empezar y estira al terminar.',
+    descanso:    'Deja las pantallas media hora antes: dormir bien ayuda a controlar el hambre del día siguiente.'
+  },
+  consejo: function(item, rompeAyuno){
+    if (rompeAyuno && this.PESOS[item.tipo]) return 'Es tu primera comida después del ayuno: empieza por la proteína, sigue con las verduras y come despacio.';
+    return this.CONSEJOS[item.tipo] || null;
+  },
+  instruccion: function(item, items, plan, rompeAyuno){
+    var m = this.metaComida(item, items, plan), c = this.consejo(item, rompeAyuno);
+    var partes = [];
+    if (m) partes.push('Apunta a unas '+fmtNum(m.kcal)+' kcal con unos '+m.proteina+' g de proteína.');
+    if (c) partes.push(c);
+    return partes.join(' ') || null;
+  }
+};
+
+/* ---------- Programador de avisos (app Android) ----------
+   El teléfono no ejecuta la app cuando está cerrada, así que VITALIA deja
+   programados por adelantado los avisos de hoy y de los próximos días.
+   Cada vez que algo cambia, se recalculan todos. */
+var preguntaDe = function(i){ var t = TIPOS[i.tipo] || TIPOS.personal; return t.q || ('¿Hiciste esto: '+i.nombre.toLowerCase()+'?'); };
+var msDe = function(fecha, hhmm){ var f = fecha.split('-').map(Number), h = hhmm.split(':').map(Number); return new Date(f[0], f[1]-1, f[2], h[0], h[1], 0, 0).getTime(); };
+
+var Programador = {
+  REGLAS: {diasAdelante:2, maximo:64, margenMs:30000},
+  planificar: function(o){
+    // o: {fecha, items, plantillas, ahoraMs, prefs, ayuno, ayunos}
+    var R = this.REGLAS, out = [], prefs = o.prefs;
+    var actividad = function(base, fecha, hhmm, k){
+      var at = msDe(fecha, hhmm) + k*prefs.intervalo*60000;
+      return {at:at, tipo:'actividad', tipoAct:base.tipo, fecha:fecha, plantillaId:base.plantillaId || base.id, instId:base.instId || null,
+        titulo:preguntaDe(base), cuerpo:k === 0 ? base.nombre+', programado para las '+fmtHora(hhmm) : 'Sigue pendiente: '+base.nombre.toLowerCase()+' ('+fmtHora(hhmm)+')'};
+    };
+    var porDia = {};
+    var agregar = function(n){ if (n.at > o.ahoraMs + R.margenMs) { (porDia[n.fecha] = porDia[n.fecha] || []).push(n); } };
+    // Hoy: lo que falta por llegar y lo que sigue pendiente de respuesta
+    o.items.forEach(function(i){
+      if (FINALES.has(i.estado) || i.estado === 'en_curso') return;
+      var base = {tipo:i.tipo, nombre:i.nombre, plantillaId:i.plantillaId, instId:i.id};
+      for (var k = 0; k <= prefs.reavisos; k++) agregar(actividad(base, o.fecha, i.horaActual, k));
+    });
+    // Próximos días, según las plantillas
+    for (var d = 1; d <= R.diasAdelante; d++) {
+      var f = sumarDias(o.fecha, d);
+      o.plantillas.forEach(function(pl){
+        if (!Agenda.aplicaHoy(pl, f)) return;
+        for (var k = 0; k <= prefs.reavisos; k++) agregar(actividad({tipo:pl.tipo, nombre:pl.nombre, plantillaId:pl.id}, f, pl.hora, k));
+      });
+    }
+    Object.keys(porDia).forEach(function(f){
+      porDia[f].sort(function(a,b){ return a.at - b.at; }).slice(0, prefs.maxDia).forEach(function(n){ out.push(n); });
+    });
+    // Ayuno: inicio al cerrar la ventana y aviso de ventana abierta
+    if (o.ayuno && o.ayuno.activo) {
+      var ses = o.ayunos || [], enCurso = Ayuno.enCurso(ses), v = Ayuno.ventana(o.ayuno);
+      if (enCurso && !enCurso.avisoListo) {
+        var finP = enCurso.inicio + enCurso.objetivoH*HORA_MS;
+        if (finP > o.ahoraMs + R.margenMs) out.push({at:finP, tipo:'ayuno', titulo:'Tu ventana de comida está abierta',
+          cuerpo:'Completaste '+enCurso.objetivoH+' horas de ayuno. Rompe el ayuno con proteína y verduras.', fecha:hoyKey(new Date(finP))});
+      }
+      for (var d2 = 0; d2 <= R.diasAdelante; d2++) {
+        var f2 = sumarDias(o.fecha, d2);
+        if (d2 === 0 && (enCurso || ses.some(function(s){ return s.fecha === f2; }))) continue;
+        var at2 = msDe(f2, v.fin);
+        if (at2 > o.ahoraMs + R.margenMs) out.push({at:at2, tipo:'ayuno', titulo:'¿Terminaste tu última comida?',
+          cuerpo:'Tu ventana de comida cierra ahora. Confirma en VITALIA el inicio de tu ayuno '+o.ayuno.nivel+'.', fecha:f2});
+      }
+    }
+    return out.sort(function(a,b){ return a.at - b.at; }).slice(0, R.maximo);
+  }
+};

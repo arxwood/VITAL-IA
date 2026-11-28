@@ -1,4 +1,4 @@
-/* VITALIA 1.0 · Aplicación (interfaz, almacenamiento y avisos). Usa js/nucleo.js. */
+/* VITALIA 1.2 · Aplicación (interfaz, almacenamiento y avisos). Usa js/nucleo.js. */
 'use strict';
 
 /* =========================================================
@@ -87,6 +87,92 @@ var Store = {
 };
 
 /* =========================================================
+   APP ANDROID (Capacitor): avisos con la app cerrada, botón Atrás
+   y respaldo por el menú de compartir. En el navegador no hace nada.
+   ========================================================= */
+var Nativo = {
+  activo: !!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform() && window.capacitorExports),
+  P:{}, firma:null, timer:null, permiso:'prompt', exactas:null, cola:[], listo:false, programados:0,
+  plugin: function(n){ if (!this.P[n]) this.P[n] = window.capacitorExports.registerPlugin(n); return this.P[n]; },
+  iniciar: async function(){
+    if (!this.activo) return;
+    var self = this, LN = this.plugin('LocalNotifications'), App = this.plugin('App');
+    try { await LN.createChannel({id:'vitalia', name:'Recordatorios de VITALIA', description:'Actividades del día y ayuno', importance:4, visibility:1, vibration:true}); } catch (e) {}
+    try {
+      await LN.registerActionTypes({types:Object.keys(TIPOS).map(function(k){
+        return {id:'act-'+k, actions:[{id:'completada', title:TIPOS[k].hecho}, {id:'posponer15', title:'Posponer 15 min'}]};
+      })});
+    } catch (e) {}
+    try {
+      LN.addListener('localNotificationActionPerformed', function(a){
+        self.cola.push({accion:a.actionId, extra:(a.notification && a.notification.extra) || {}}); self.procesarCola();
+      });
+      App.addListener('backButton', function(){
+        if (S.onboarding && S.onboarding.paso > 0) { S.onboarding.paso--; S.onboarding.error = null; render(); }
+        else if (!S.onboarding && S.tab !== 'hoy') { S.tab = 'hoy'; S.ayunoFlujo = null; render(); window.scrollTo(0,0); }
+        else App.exitApp();
+      });
+      App.addListener('appStateChange', function(st){ if (st.isActive) { tick(); self.firma = null; self.reprogramar(); } });
+    } catch (e) {}
+    await this.leerPermisos();
+  },
+  leerPermisos: async function(){
+    var LN = this.plugin('LocalNotifications');
+    try { this.permiso = (await LN.checkPermissions()).display; } catch (e) { this.permiso = 'denied'; }
+    try { this.exactas = (await LN.checkExactNotificationSetting()).exact_alarm; } catch (e) { this.exactas = null; }
+  },
+  pedirPermiso: async function(){
+    try { this.permiso = (await this.plugin('LocalNotifications').requestPermissions()).display; } catch (e) { this.permiso = 'denied'; }
+    return this.permiso === 'granted';
+  },
+  pedirExactas: async function(){
+    try { this.exactas = (await this.plugin('LocalNotifications').changeExactNotificationSetting()).exact_alarm; } catch (e) {}
+    this.firma = null; this.reprogramar();
+  },
+  /* Botones de la notificación: «Ya lo hice» y «Posponer 15 min». */
+  procesarCola: async function(){
+    if (!this.listo) return;
+    while (this.cola.length) {
+      var c = this.cola.shift(), ex = c.extra;
+      if (ex.tipo === 'actividad' && S.dia && ex.fecha === S.dia.fecha && (c.accion === 'completada' || c.accion === 'posponer15')) {
+        var it = S.dia.items.find(function(i){ return i.id === ex.instId; }) || S.dia.items.find(function(i){ return i.plantillaId === ex.plantillaId; });
+        if (it) { await accionExterna(it.id, c.accion); continue; }
+      }
+      if (!S.onboarding) { S.tab = 'hoy'; render(); }
+    }
+  },
+  reprogramar: function(){
+    if (!this.activo || !this.listo || !S.dia || !S.prefs) return;
+    var self = this; clearTimeout(this.timer);
+    this.timer = setTimeout(function(){ self._reprogramar(); }, 600);
+  },
+  _reprogramar: async function(){
+    var LN = this.plugin('LocalNotifications');
+    var firma = JSON.stringify([S.prefs, S.dia.fecha, S.dia.items.map(function(i){ return [i.id, i.estado, i.horaActual]; }),
+      S.plantillas, S.ayuno, (S.ayunos || []).slice(-3), this.permiso, this.exactas]);
+    if (firma === this.firma) return;
+    this.firma = firma;
+    try {
+      var pend = await LN.getPending();
+      if (pend.notifications && pend.notifications.length) await LN.cancel({notifications:pend.notifications.map(function(n){ return {id:n.id}; })});
+      this.programados = 0;
+      if (!S.prefs.notificaciones || this.permiso !== 'granted') return;
+      var plan = Programador.planificar({fecha:S.dia.fecha, items:S.dia.items, plantillas:S.plantillas, ahoraMs:Date.now(), prefs:S.prefs, ayuno:S.ayuno, ayunos:S.ayunos});
+      if (!plan.length) return;
+      var exacta = this.exactas === 'granted';
+      await LN.schedule({notifications:plan.map(function(n, k){
+        var o = {id:k+1, title:n.titulo, body:n.cuerpo, channelId:'vitalia', smallIcon:'ic_stat_vitalia', iconColor:'#2F6B4F',
+          schedule:{at:new Date(n.at), allowWhileIdle:true}, isExactNotification:exacta,
+          extra:{tipo:n.tipo, fecha:n.fecha, plantillaId:n.plantillaId || null, instId:n.instId || null}};
+        if (n.tipo === 'actividad') o.actionTypeId = 'act-'+(TIPOS[n.tipoAct] ? n.tipoAct : 'personal');
+        return o;
+      })});
+      this.programados = plan.length;
+    } catch (e) { this.firma = null; }
+  }
+};
+
+/* =========================================================
    ESTADO
    ========================================================= */
 var S = {
@@ -95,8 +181,17 @@ var S = {
   tab:'hoy', abierto:null, posponerDe:null, horaDe:null,
   onboarding:null, edicion:null, toast:null, totalEventos:0,
   confirmarBorrado:false, recienCreado:false, reloj:null, diarioAbierto:false,
-  importPendiente:null, descargas:null, avisoPermiso:null
+  importPendiente:null, descargas:null, avisoPermiso:null,
+  ayuno:{activo:false}, ayunos:[], ayunoFlujo:null, ayunoAccion:null, ayunoSnooze:0, confirmarPausa:false
 };
+function msHoy(hhmm){ var d = new Date(), p = hhmm.split(':'); d.setHours(+p[0], +p[1], 0, 0); return d.getTime(); }
+function estadoAyuno(){
+  var e = Ayuno.estado(S.ayuno, S.ayunos, Date.now(), hoyKey(), ahoraMin());
+  e.pospuesto = e.modo === 'listo' && Date.now() < S.ayunoSnooze;
+  return e;
+}
+async function guardarAyunos(){ S.ayunos = S.ayunos.slice(-90); await Store.set('ayunos', S.ayunos); }
+function planActual(){ return S.perfil ? Nutricion.plan(S.perfil) : null; }
 var $ = function(s){ return document.querySelector(s); };
 var esc = function(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); };
 
@@ -150,6 +245,13 @@ async function prepararDia(){
 function calcularSugerencias(){
   S.sugerencias = Aprendizaje.sugerencias(S.historial, S.plantillas, S.descartadas, S.dia.fecha)
     .sort(function(a, b){ return (a.tipo === 'horario' ? 0 : 1) - (b.tipo === 'horario' ? 0 : 1); });
+  if (S.ayuno && S.ayuno.activo) {
+    var d = S.descartadas.ayuno;
+    if (!d || diasEntre(d, S.dia.fecha) >= Aprendizaje.REGLAS.pausaDias) {
+      var e = Ayuno.evaluarNivel(S.ayunos, S.diarios, S.ayuno, S.dia.fecha);
+      if (e) S.sugerencias.unshift(e);
+    }
+  }
 }
 
 async function tick(renderizar){
@@ -166,11 +268,23 @@ async function tick(renderizar){
       notificar(pend[j]);
     }
   }
+  // Ayuno: cierre de los que nadie confirmó y avisos de inicio y de ventana abierta
+  if (Ayuno.vencer(S.ayunos, Date.now()).length) { await guardarAyunos(); cambio = true; }
+  var ea = estadoAyuno();
+  if (ea.modo === 'listo' && !ea.sesion.avisoListo) {
+    ea.sesion.avisoListo = true; await guardarAyunos(); cambio = true;
+    notificarTexto('Tu ventana de comida está abierta', 'Ayuno de '+fmtDur(ea.prog.transcurrido)+' completo. Rompe el ayuno con proteína y verduras.', 'ayuno');
+  }
+  if (ea.modo === 'iniciar' && S.ayuno.avisoInicio !== S.dia.fecha) {
+    S.ayuno.avisoInicio = S.dia.fecha; await Store.set('ayuno', S.ayuno); cambio = true;
+    notificarTexto('¿Terminaste tu última comida?', 'Tu ayuno '+S.ayuno.nivel+' empieza al cerrar tu ventana. Confírmalo en VITALIA.', 'ayuno');
+  }
+  if (S.tab === 'hoy' && (ea.modo === 'en_curso' || ea.modo === 'listo')) cambio = true;
   if (cambio) {
     await guardarDia();
     if (renderizar !== false && !S.horaDe && !S.posponerDe && !document.activeElement.matches('input,textarea,select')) render();
   }
-  var n = pend.length;
+  var n = pend.length + (ea.modo === 'iniciar' || (ea.modo === 'listo' && !ea.pospuesto) ? 1 : 0);
   document.title = n ? '('+n+') VITALIA' : 'VITALIA';
 }
 function iniciarReloj(){
@@ -184,6 +298,7 @@ function iniciarReloj(){
    ========================================================= */
 function permisoNotif(){ return ('Notification' in window) ? Notification.permission : 'no-disponible'; }
 async function notificar(i){
+  if (Nativo.activo) return;
   if (!S.prefs.notificaciones || permisoNotif() !== 'granted' || document.visibilityState === 'visible') return;
   var t = tipo(i);
   var opciones = {body:i.nombre+', programado para las '+fmtHora(i.horaActual), tag:i.id, renotify:true,
@@ -197,6 +312,16 @@ async function notificar(i){
     n.onclick = function(){ window.focus(); n.close(); };
   } catch (e) {}
 }
+async function notificarTexto(titulo, cuerpo, tag){
+  if (Nativo.activo) return;
+  if (!S.prefs.notificaciones || permisoNotif() !== 'granted' || document.visibilityState === 'visible') return;
+  var o = {body:cuerpo, tag:tag, renotify:true, icon:'iconos/icono-192.png', data:{}};
+  try {
+    var reg = ('serviceWorker' in navigator) ? await navigator.serviceWorker.getRegistration() : null;
+    if (reg) { await reg.showNotification(titulo, o); return; }
+    var n = new Notification(titulo, o); n.onclick = function(){ window.focus(); n.close(); };
+  } catch (e) {}
+}
 async function accionExterna(id, acc){
   if (!S.dia) return;
   S.tab = 'hoy';
@@ -206,6 +331,11 @@ async function accionExterna(id, acc){
 }
 async function activarNotificaciones(activar){
   if (!activar) { S.prefs.notificaciones = false; await Store.set('prefs', S.prefs); S.avisoPermiso = null; render(); return; }
+  if (Nativo.activo) {
+    if (await Nativo.pedirPermiso()) { S.prefs.notificaciones = true; S.avisoPermiso = null; await Store.set('prefs', S.prefs); }
+    else { S.prefs.notificaciones = false; S.avisoPermiso = 'Android tiene bloqueados los avisos de VITALIA. Actívalos en Ajustes, Aplicaciones, VITALIA, Notificaciones, y vuelve a encenderlos aquí.'; }
+    Nativo.firma = null; render(); return;
+  }
   if (!('Notification' in window)) { S.avisoPermiso = 'Este navegador no permite avisos del sistema.'; render(); return; }
   var p = Notification.permission;
   if (p === 'default') { try { p = await Notification.requestPermission(); } catch (e) { p = 'denied'; } }
@@ -225,7 +355,16 @@ async function accion(id, a, opciones){
   await registrar(i, de, a, 'usuario');
   await guardarDia();
   S.abierto = null; S.posponerDe = null; S.horaDe = null;
-  mostrarToast(mensajeTras(i, a), antes);
+  // Comer termina el ayuno: confirmar una comida es confirmar que se rompió.
+  var extra = '', antesAy = null, sa = Ayuno.enCurso(S.ayunos);
+  if (sa && COMIDAS.indexOf(i.tipo) !== -1 && (a === 'completada' || a === 'en_curso')) {
+    antesAy = JSON.stringify(S.ayunos);
+    if (Ayuno.cerrar(sa, msHoy(a === 'completada' ? i.horaReal : i.inicio))) {
+      await guardarAyunos();
+      extra = ' Ayuno de '+fmtDur(sa.fin - sa.inicio)+(sa.estado === 'completado' ? ', completo.' : '.');
+    } else antesAy = null;
+  }
+  mostrarToast(mensajeTras(i, a)+extra, antes, antesAy);
   render();
 }
 function mensajeTras(i, a){
@@ -235,7 +374,9 @@ function mensajeTras(i, a){
   return 'Anotado. Seguimos con lo siguiente.';
 }
 async function deshacer(){
-  var t = S.toast; if (!t || !t.antes) return;
+  var t = S.toast; if (!t) return;
+  if (t.antesAyunos) { S.ayunos = JSON.parse(t.antesAyunos); await guardarAyunos(); }
+  if (!t.antes) { ocultarToast(); render(); return; }
   var idx = S.dia.items.findIndex(function(x){ return x.id === t.antes.id; });
   if (idx === -1) return;
   var actual = S.dia.items[idx];
@@ -245,8 +386,8 @@ async function deshacer(){
   ocultarToast(); render();
 }
 var toastTimer = null;
-function mostrarToast(texto, antes){
-  S.toast = {texto:texto, antes:antes || null};
+function mostrarToast(texto, antes, antesAyunos){
+  S.toast = {texto:texto, antes:antes || null, antesAyunos:antesAyunos || null};
   clearTimeout(toastTimer);
   toastTimer = setTimeout(ocultarToast, 6000);
 }
@@ -255,7 +396,7 @@ function renderToast(){
   var z = $('#toast-zona');
   if (!S.toast) { z.innerHTML = ''; return; }
   z.innerHTML = '<div class="toast" role="status"><span>'+esc(S.toast.texto)+'</span>'+
-    (S.toast.antes ? '<button data-a="deshacer">Deshacer</button>' : '')+'</div>';
+    (S.toast.antes || S.toast.antesAyunos ? '<button data-a="deshacer">Deshacer</button>' : '')+'</div>';
 }
 
 /* =========================================================
@@ -303,11 +444,14 @@ function heroHTML(){
     c = '<p class="meta">'+esc(enCurso.nombre)+': empezaste a las '+fmtHora(enCurso.inicio || enCurso.horaActual)+'</p>'+
         '<h1 class="q">¿Ya terminaste?</h1>'+accionesHTML(enCurso, 'hero');
   } else if (pend.length) {
-    var i = pend[0];
+    // Lo más reciente es lo que importa ahora; lo anterior sigue en «Tu día».
+    var i = pend[pend.length-1];
     var pos = i.pospuestas ? ' (pospuesto '+(i.pospuestas === 1 ? 'una vez' : i.pospuestas+' veces')+')' : '';
     c = '<p class="meta">'+esc(i.nombre)+', programado para las '+fmtHora(i.horaActual)+pos+'</p>'+
-        '<h1 class="q">'+esc(pregunta(i))+'</h1>'+accionesHTML(i, 'hero');
-    if (pend.length > 1) c += '<p class="mas">Tienes '+(pend.length-1)+(pend.length === 2 ? ' actividad más' : ' actividades más')+' por confirmar en tu día.</p>';
+        '<h1 class="q">'+esc(pregunta(i))+'</h1>'+guiaHTML(i)+accionesHTML(i, 'hero');
+    if (pend.length > 1) c += '<p class="mas">Tienes '+(pend.length-1)+(pend.length === 2 ? ' actividad más' : ' actividades más')+' por confirmar más abajo, en tu día.</p>';
+  } else if (ayunoEnHero()) {
+    c = ayunoCuerpo(estadoAyuno());
   } else {
     var sig = items.find(function(i){ return i.estado === 'programada' || i.estado === 'pospuesta'; });
     if (sig) {
@@ -323,9 +467,88 @@ function heroHTML(){
   }
   return '<section class="ahora" data-momento="'+momento()+'">'+c+'</section>';
 }
+function guiaHTML(i){
+  var rompe = !!Ayuno.enCurso(S.ayunos);
+  var t = Guia.instruccion(i, S.dia.items, planActual(), rompe);
+  return t ? '<p class="guia">'+esc(t)+'</p>' : '';
+}
+function ayunoEnHero(){
+  if (S.dia.items.some(function(i){ return i.estado === 'en_curso' || i.estado === 'pendiente'; })) return false;
+  var e = estadoAyuno();
+  return e.modo === 'iniciar' || e.modo === 'en_curso' || (e.modo === 'listo' && !e.pospuesto);
+}
+function ultimaComidaHoy(){
+  var h = null;
+  S.dia.items.forEach(function(i){ if (COMIDAS.indexOf(i.tipo) !== -1 && i.estado === 'completada' && i.horaReal && (!h || aMin(i.horaReal) > aMin(h))) h = i.horaReal; });
+  return h && ahoraMin() - aMin(h) <= 240 && aMin(h) <= ahoraMin() ? h : null;
+}
+function ayunoCuerpo(e){
+  var niv = S.ayuno.nivel, A = S.ayunoAccion, out = '';
+  var guia = Ayuno.guia(e), g = guia ? '<p class="guia">'+esc(guia)+'</p>' : '';
+  var seg = '<p class="nota-seg">'+esc(Ayuno.SEGURIDAD)+'</p>';
+  var horaInput = function(label, accion){
+    return '<div class="acciones"><label class="sub" for="ayuno-hora">'+label+'</label><input type="time" id="ayuno-hora" value="'+deMin(ahoraMin())+'">'+
+      '<div class="btn-row"><button class="btn btn-main" data-a="'+accion+'">Guardar</button><button class="btn btn-sec" data-a="ayuno-cancelar">Cancelar</button></div></div>';
+  };
+  if (e.modo === 'iniciar') {
+    var ult = ultimaComidaHoy();
+    out = '<p class="meta">Ayuno '+niv+'. Tu ventana de comida cerró a las '+fmtHora(e.ventana.fin)+'</p><h2 class="q">¿Terminaste tu última comida?</h2>'+g+
+      (A === 'hora-inicio' ? horaInput('¿A qué hora terminaste de comer?', 'ayuno-hora-inicio') :
+        '<div class="acciones">'+(ult ? '<button class="btn btn-main" data-a="ayuno-iniciar" data-hora="'+ult+'">Sí, ayuno desde las '+fmtHora(ult)+'</button>'
+                                      : '<button class="btn btn-main" data-a="ayuno-iniciar">Sí, empiezo ahora</button>')+
+        '<button class="btn btn-sec" data-a="ayuno-accion" data-v="hora-inicio">Terminé a otra hora</button>'+
+        '<div class="links"><button class="btn-text" data-a="ayuno-omitir">Hoy no hago ayuno</button></div></div>');
+  } else if (e.modo === 'en_curso' || e.modo === 'listo') {
+    var se = e.sesion, p = e.prog, listo = e.modo === 'listo';
+    var ayer = hoyKey(new Date(se.inicio)) !== hoyKey() ? ' de ayer' : '';
+    out = '<p class="meta">Ayuno '+se.nivel+', desde las '+fmtHora(hhmmDeMs(se.inicio))+ayer+'</p>'+
+      '<h2 class="q">'+(listo ? 'Tu ventana está abierta.' : 'Llevas '+fmtDur(p.transcurrido)+'.')+'</h2>'+
+      '<div class="barra-ayuno" role="progressbar" aria-label="Avance del ayuno" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+Math.round(p.pct*100)+'"><i style="width:'+(p.pct*100).toFixed(1)+'%"></i></div>'+
+      '<p class="sig">'+(listo ? frase('Llevas '+fmtDur(p.transcurrido)+' de ayuno; tu meta eran '+se.objetivoH+' h')
+                              : frase('Termina a las '+fmtHora(hhmmDeMs(p.finPrevisto))+'; faltan '+fmtDur(p.restante)))+'</p>'+g;
+    if (A === 'hora-fin') out += horaInput('¿A qué hora comiste?', 'ayuno-hora-fin');
+    else if (A === 'romper') out += '<div class="acciones"><p class="sub">¿Vas a comer ahora? Llevas '+fmtDur(p.transcurrido)+'.</p>'+
+      '<div class="btn-row"><button class="btn btn-main" data-a="ayuno-cerrar">Sí, voy a comer</button><button class="btn btn-sec" data-a="ayuno-cancelar">Sigo en ayuno</button></div></div>';
+    else if (listo) out += '<div class="acciones"><button class="btn btn-main" data-a="ayuno-cerrar">Ya comí</button>'+
+      '<button class="btn btn-sec" data-a="ayuno-accion" data-v="hora-fin">Comí a otra hora</button>'+
+      (e.pospuesto ? '' : '<div class="links"><button class="btn-text" data-a="ayuno-snooze">Sigo un rato más</button></div>')+'</div>';
+    else out += '<div class="acciones"><button class="btn btn-sec" data-a="ayuno-accion" data-v="romper">Romper el ayuno ahora</button></div>';
+    out += seg;
+  } else if (e.modo === 'ventana') {
+    var prev = e.anterior && e.anterior.fin && (Date.now() - e.anterior.fin < 20*HORA_MS) ? e.anterior : null;
+    out = '<p class="meta">Ayuno '+niv+'</p><h2 class="q">Ventana de comida: '+fmtHora(e.ventana.inicio)+' a '+fmtHora(e.ventana.fin)+'</h2>'+
+      (prev ? '<p class="sig">'+frase('Último ayuno: '+fmtDur(prev.fin - prev.inicio)+(prev.estado === 'completado' ? ', completo' : ''))+'</p>' : '')+
+      (e.deHoy && e.deHoy.estado === 'omitido' ? '<p class="sig">Hoy decidiste no hacer ayuno.</p>' : '')+
+      '<div class="links"><button class="btn-text" data-a="ayuno-iniciar">Ya terminé de comer por hoy: empezar el ayuno</button></div>';
+  }
+  return out;
+}
+function ayunoTarjetaHTML(){
+  if (!S.ayuno.activo || ayunoEnHero()) return '';
+  return '<section class="ayuno-card" aria-label="Ayuno">'+ayunoCuerpo(estadoAyuno())+'</section>';
+}
 function sugerenciaHTML(){
   if (S.descartadas.__respondidaEl === S.dia.fecha) return '';
   var s = S.sugerencias[0]; if (!s) return '';
+  if (s.tipo === 'ayuno-subir' || s.tipo === 'ayuno-bajar') {
+    var v = Ayuno.ventana({nivel:s.a, fin:S.ayuno.fin}), txt;
+    if (s.tipo === 'ayuno-subir') txt = 'Completaste '+s.completos+' de tus últimos '+s.total+' ayunos '+s.de+' sin hambre fuerte. ¿Quieres pasar a '+s.a+'? '+frase('Tu ventana de comida sería de '+fmtHora(v.inicio)+' a '+fmtHora(v.fin));
+    else {
+      var partes = [];
+      if (s.rotos >= Ayuno.REGLAS.maxRotosBajar) partes.push(s.rotos+' de '+s.total+' terminaron antes de tiempo');
+      if (s.hambre >= Ayuno.REGLAS.hambreAltaBajar) partes.push('anotaste mucha hambre '+s.hambre+' días');
+      txt = 'Esta semana el ayuno '+s.de+' te costó: '+partes.join(' y ')+'. Es normal. ¿Volvemos a '+s.a+' por un tiempo?';
+    }
+    return '<section class="sugerencia" aria-label="Sugerencia"><p class="sub">Tu ayuno</p><p>'+esc(txt)+'</p>'+
+      '<div class="acciones"><button class="btn btn-main" data-a="sug-ayuno" data-nivel="'+s.a+'">'+(s.tipo === 'ayuno-subir' ? 'Sí, probar '+s.a : 'Sí, volver a '+s.a)+'</button>'+
+      '<div class="links"><button class="btn-text" data-a="sug-descartar" data-id="ayuno">Seguir en '+s.de+'</button></div></div></section>';
+  }
+  if (s.tipo === 'ayuno-pausa') {
+    return '<section class="sugerencia" aria-label="Sugerencia"><p class="sub">Tu ayuno</p>'+
+      '<p>El ayuno no te está resultando cómodo, y está bien: no le sirve a todo el mundo. Tu plan de calorías funciona igual sin él. ¿Lo pausamos?</p>'+
+      '<div class="acciones"><button class="btn btn-main" data-a="ayuno-ir-pausa">Pausar el ayuno</button>'+
+      '<div class="links"><button class="btn-text" data-a="sug-descartar" data-id="ayuno">Seguir intentando</button></div></div></section>';
+  }
   if (s.tipo === 'horario') {
     return '<section class="sugerencia" aria-label="Sugerencia"><p class="sub">Tu horario real</p>'+
       '<p>'+frase('En tus últimos '+s.muestras+' registros, '+esc(minuscula(s.nombre))+' fue hacia las '+fmtHora(s.nueva))+
@@ -422,6 +645,19 @@ function semanaHTML(){
   return '<div class="semana" role="img" aria-label="Actividades hechas por día">'+cols+'</div>'+
     '<p class="ayuda">'+(tot ? 'En los últimos 7 días registraste como hechas '+hechas+' de '+tot+' actividades.' : 'Aún no hay actividades registradas.')+'</p>';
 }
+function ayunosProgresoHTML(){
+  var lista = S.ayunos.filter(function(x){ return x.estado !== 'en_curso'; }).slice(-7).reverse();
+  if (!S.ayuno.activo && !lista.length) return '';
+  var et = {completado:'Completo', roto:'Terminado antes', no_confirmado:'Sin confirmar', omitido:'No hubo ayuno'};
+  var hechos = lista.filter(function(x){ return x.estado === 'completado' || x.estado === 'roto'; });
+  var comp = hechos.filter(function(x){ return x.estado === 'completado'; }).length;
+  return '<section class="bloque"><h3>Ayunos</h3>'+
+    (lista.length ? '<p class="ayuda">'+(hechos.length ? 'De tus últimos '+hechos.length+' ayunos, completaste '+comp+'.' : 'Aún no hay ayunos terminados.')+'</p>'+
+      '<ul class="lista-pesos">'+lista.map(function(x){
+        return '<li><span>'+esc(fechaDeKey(x.fecha).toLocaleDateString('es-CO',{weekday:'short',day:'numeric',month:'short'}))+' · '+x.nivel+'</span><b>'+
+          (x.fin ? fmtDur(x.fin - x.inicio)+', ' : '')+et[x.estado].toLowerCase()+'</b></li>'; }).join('')+'</ul>'
+     : '<p class="ayuda">Cuando completes tu primer ayuno, verás aquí cómo te va.</p>')+'</section>';
+}
 function progresoHTML(){
   var serie = Tendencia.calcular(S.pesos);
   var ult = serie[serie.length-1];
@@ -440,6 +676,7 @@ function progresoHTML(){
     '<p class="ayuda">Para comparar mejor, pésate en condiciones parecidas, por ejemplo al levantarte.</p>'+
     '<p class="error" id="peso-error" role="alert"></p>'+
     '<button class="btn btn-primary btn-wide" data-a="peso-guardar">Guardar peso</button></section>'+
+    ayunosProgresoHTML()+
     '<section class="bloque"><h3>Hábitos de la semana</h3>'+semanaHTML()+'</section>'+
     '<section class="bloque"><h3>Diario</h3>'+
     (diarios.length ? '<ul class="registro-diario">'+diarios.map(function(x){
@@ -487,8 +724,109 @@ function planHTML(){
   }
   out += '</ol><p class="nota">Tu IMC actual es '+fmtNum(r.imc,1)+'.</p></details>'+
     '<p class="nota">Son estimaciones orientativas y no reemplazan una evaluación médica o nutricional. El plan usa tu último peso registrado; los cambios de un solo día no lo vuelven a calcular de forma brusca porque la meta solo se mueve unas pocas kilocalorías por kilo.</p>';
+  out += '<section class="bloque"><h3>Ayuno intermitente</h3>';
+  if (S.ayuno.activo) {
+    var va = Ayuno.ventana(S.ayuno);
+    out += '<p>Nivel '+S.ayuno.nivel+'. '+frase('Comes de '+fmtHora(va.inicio)+' a '+fmtHora(va.fin))+' La meta de calorías es la misma; el ayuno solo reduce las horas en las que comes.</p>'+
+      '<button class="btn btn-ghost btn-wide" data-a="tab" data-tab="ayuno">Ajustar mi ayuno</button>';
+  } else if (Ayuno.elegible(p).ok) {
+    out += '<p class="ayuda" style="margin-bottom:12px">Opcional. Comer dentro de una ventana de horas ayuda a muchas personas a cumplir su meta de calorías. VITALIA te guía en cada momento.</p>'+
+      '<button class="btn btn-ghost btn-wide" data-a="tab" data-tab="ayuno">Conocer el ayuno</button>';
+  } else {
+    out += '<p class="ayuda">Por lo que indicaste en tu evaluación, VITALIA no te propone ayuno. Si te interesa, consúltalo con tu médico o nutricionista.</p>';
+  }
+  out += '</section>';
   if (S.recienCreado) out += '<button class="btn btn-primary btn-wide" data-a="tab" data-tab="hoy">Ir a mi día</button>';
   return out;
+}
+function ayunoVistaHTML(){
+  var f = S.ayunoFlujo, out = '';
+  if (S.ayuno.activo && !f) {
+    var va = Ayuno.ventana(S.ayuno), nv = NIVELES_AYUNO[S.ayuno.nivel];
+    out = '<h1 class="titulo">Tu ayuno</h1><p class="intro">Nivel '+nv.t+'. '+nv.d+'</p>'+
+      '<dl class="datos"><dt>Ventana de comida</dt><dd>'+fmtHora(va.inicio)+' a '+fmtHora(va.fin)+'</dd><dt>Desde</dt><dd>'+esc(fechaDeKey(S.ayuno.desde).toLocaleDateString('es-CO',{day:'numeric',month:'long'}))+'</dd></dl>'+
+      '<button class="btn btn-primary btn-wide" data-a="af-editar">Cambiar nivel u horario</button>';
+    if (S.confirmarPausa) {
+      out += '<section class="bloque"><p class="aviso">Al pausar, VITALIA deja de guiarte con el ayuno'+(S.ayuno.respaldoPlantillas ? ' y vuelve a poner tus comidas como estaban antes de activarlo' : '')+'. Puedes activarlo de nuevo cuando quieras.</p>'+
+        '<div class="pie"><button class="btn btn-ghost" data-a="ayuno-pausa-no">Cancelar</button><button class="btn btn-primary" data-a="ayuno-pausa-si">Pausar el ayuno</button></div></section>';
+    } else out += '<div class="pie"><button class="btn btn-ghost solo" data-a="ayuno-pausa">Pausar el ayuno</button></div>';
+    return out;
+  }
+  if (!f) f = S.ayunoFlujo = {paso:'info', nivel:'12:12', fin:finSugerido(), cond:{}};
+  var el = Ayuno.elegible(S.perfil);
+  var volver = '<button class="btn btn-ghost" data-a="af-salir">Volver</button>';
+  if (f.paso === 'info') {
+    out = '<h1 class="titulo">Ayuno intermitente</h1>'+
+      '<p>Consiste en comer dentro de una ventana de horas y no comer el resto del día. La mayor parte del ayuno ocurre mientras duermes.</p>'+
+      '<p>Funciona porque ayuda a comer menos, no por un efecto especial: los estudios muestran que, con las mismas calorías, se baja de peso de forma parecida con o sin ayuno. Por eso tu meta diaria no cambia; el ayuno es una forma de cumplirla más fácil.</p>'+
+      '<p>VITALIA te dirá cuándo empieza y termina tu ayuno, qué puedes tomar mientras tanto, con qué romperlo, y ajustará el nivel según cómo te vaya.</p>';
+    if (!el.ok) out += '<p class="aviso">Por lo que indicaste en tu evaluación, el ayuno necesita acompañamiento de tu médico o nutricionista, así que VITALIA no lo activa.</p><div class="pie">'+volver+'</div>';
+    else out += '<div class="pie">'+volver+'<button class="btn btn-primary" data-a="af-paso" data-paso="chequeo">Continuar</button></div>';
+  } else if (f.paso === 'chequeo') {
+    out = '<h1 class="titulo">Antes de empezar</h1><p class="intro">Marca lo que aplique en tu caso. Si marcas algo, el ayuno debe hacerse con acompañamiento médico.</p>'+
+      Ayuno.CONDICIONES.map(function(c){ return '<label class="opcion"><input type="checkbox" data-af-cond="'+c.k+'"'+(f.cond[c.k] ? ' checked' : '')+'><div><b>'+c.t+'</b></div></label>'; }).join('')+
+      '<div class="pie"><button class="btn btn-ghost" data-a="af-paso" data-paso="info">Atrás</button><button class="btn btn-primary" data-a="af-chequeo">Continuar</button></div>';
+  } else if (f.paso === 'bloqueado') {
+    out = '<h1 class="titulo">Mejor con acompañamiento</h1><p class="aviso">Con lo que marcaste, ayunar puede bajarte el azúcar o interferir con tu tratamiento. Consúltalo con tu médico antes de intentarlo. Tu plan de calorías sigue funcionando igual sin ayuno.</p><div class="pie">'+volver+'</div>';
+  } else if (f.paso === 'nivel') {
+    var vn = Ayuno.ventana(f);
+    out = '<h1 class="titulo">Tu nivel y tu horario</h1><p class="intro">Empieza por 12:12 aunque te sientas capaz de más: VITALIA te propondrá subir cuando estés lista o listo.</p>'+
+      ORDEN_AYUNO.map(function(k){ var n = NIVELES_AYUNO[k];
+        return '<label class="opcion"><input type="radio" name="af-nivel" data-af-nivel="'+k+'"'+(f.nivel === k ? ' checked' : '')+'><div><b>'+n.t+(k === '12:12' ? ' (recomendado para empezar)' : '')+'</b><span>'+n.d+'</span></div></label>'; }).join('')+
+      '<div class="campo" style="margin-top:18px"><label for="af-fin">¿A qué hora terminas normalmente tu última comida?</label><input type="time" id="af-fin" data-af-fin value="'+f.fin+'">'+
+      '<p class="ayuda" id="af-ventana">'+(Ayuno.finValido(f.fin) ? frase('Tu ventana de comida sería de '+fmtHora(vn.inicio)+' a '+fmtHora(vn.fin)) : 'Elige una hora entre la 1:00 p. m. y las 11:00 p. m.')+'</p></div>'+
+      '<p class="error" id="af-error" role="alert"></p>'+
+      '<div class="pie"><button class="btn btn-ghost" data-a="'+(S.ayuno.activo ? 'af-salir' : 'af-paso')+'" data-paso="chequeo">'+(S.ayuno.activo ? 'Cancelar' : 'Atrás')+'</button><button class="btn btn-primary" data-a="af-vista">Ver cómo queda mi día</button></div>';
+  } else if (f.paso === 'vista') {
+    var base = S.ayuno.activo && S.ayuno.respaldoPlantillas ? S.ayuno.respaldoPlantillas : S.plantillas;
+    var r = Ayuno.ajustarComidas(base, f);
+    out = '<h1 class="titulo">Así quedaría tu día</h1><p class="intro">Ayuno '+f.nivel+'. Comes de '+fmtHora(r.ventana.inicio)+' a '+fmtHora(r.ventana.fin)+' y ayunas el resto del día.</p>'+
+      (r.cambios.length ? '<ul class="cambios">'+r.cambios.map(function(c){
+        return '<li>'+(c.accion === 'quitar' ? '<b>'+esc(c.nombre)+'</b> se quita (quedaba muy cerca de otra comida dentro de la ventana)' : '<b>'+esc(c.nombre)+'</b> pasa de las '+fmtHora(c.de)+' a las '+fmtHora(c.a))+'</li>'; }).join('')+'</ul>'
+        : '<p>Tus comidas ya caben en la ventana: no hay que mover nada.</p>')+
+      '<p class="ayuda">Los vasos de agua y el resto de actividades se mantienen. Podrás cambiar cualquier hora en Agenda.</p>'+
+      '<div class="pie"><button class="btn btn-ghost" data-a="af-paso" data-paso="nivel">Atrás</button><button class="btn btn-primary" data-a="af-activar">'+(S.ayuno.activo ? 'Guardar cambios' : 'Activar el ayuno')+'</button></div>';
+  }
+  return out;
+}
+function finSugerido(){
+  var cena = S.plantillas.filter(function(p){ return p.tipo === 'cena'; }).sort(function(a,b){ return aMin(b.hora) - aMin(a.hora); })[0];
+  var m = cena ? aMin(cena.hora) + 45 : aMin('19:30');
+  m = Math.round(m/15)*15;
+  return deMin(Math.min(aMin(Ayuno.REGLAS.finMax), Math.max(aMin(Ayuno.REGLAS.finMin), m)));
+}
+async function activarAyuno(){
+  var f = S.ayunoFlujo, previo = S.ayuno;
+  var respaldo = (previo.activo && previo.respaldoPlantillas) ? previo.respaldoPlantillas : JSON.parse(JSON.stringify(S.plantillas));
+  var cfg = {activo:true, nivel:f.nivel, fin:f.fin, desde:(previo.activo && previo.desde) || hoyKey(), respaldoPlantillas:respaldo, avisoInicio:previo.avisoInicio || null};
+  var r = Ayuno.ajustarComidas(respaldo, cfg);
+  // Conserva las actividades que no son comidas y que se agregaron después de activar el ayuno
+  var idsResp = new Set(respaldo.map(function(p){ return p.id; }));
+  var extras = S.plantillas.filter(function(p){ return !idsResp.has(p.id); });
+  S.plantillas = r.plantillas.concat(extras).sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+  await Store.set('plantillas', S.plantillas);
+  S.ayuno = cfg; await Store.set('ayuno', S.ayuno);
+  S.dia.items = Agenda.sincronizar(S.dia.items, S.plantillas, S.dia.fecha, ahoraMin() - 30);
+  await guardarDia(); calcularSugerencias();
+  S.ayunoFlujo = null; S.tab = 'hoy';
+  mostrarToast(frase((previo.activo ? 'Ayuno actualizado' : 'Ayuno activado')+'. Comes de '+fmtHora(r.ventana.inicio)+' a '+fmtHora(r.ventana.fin)));
+  render(); window.scrollTo(0,0);
+}
+async function pausarAyuno(){
+  var sa = Ayuno.enCurso(S.ayunos);
+  if (sa) { Ayuno.cerrar(sa, Date.now()); await guardarAyunos(); }
+  if (S.ayuno.respaldoPlantillas) {
+    var idsResp = new Set(S.ayuno.respaldoPlantillas.map(function(p){ return p.id; }));
+    var idsAntes = new Set(S.plantillas.map(function(p){ return p.id; }));
+    var extras = S.plantillas.filter(function(p){ return !idsResp.has(p.id) && COMIDAS.indexOf(p.tipo) === -1; });
+    S.plantillas = S.ayuno.respaldoPlantillas.concat(extras).sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+    await Store.set('plantillas', S.plantillas);
+    S.dia.items = Agenda.sincronizar(S.dia.items, S.plantillas, S.dia.fecha, ahoraMin() - 30);
+    await guardarDia();
+  }
+  S.ayuno = {activo:false}; await Store.set('ayuno', S.ayuno);
+  S.confirmarPausa = false; calcularSugerencias(); S.tab = 'hoy';
+  mostrarToast('Ayuno en pausa. Tu plan de calorías sigue igual.'); render(); window.scrollTo(0,0);
 }
 function agendaHTML(){
   var opts = function(sel){ return Object.keys(TIPOS).map(function(k){ return '<option value="'+k+'"'+(k === sel ? ' selected' : '')+'>'+TIPOS[k].n+'</option>'; }).join(''); };
@@ -521,24 +859,31 @@ function perfilHTML(){
     '<button class="btn btn-ghost btn-wide" data-a="editar-perfil">Editar mis datos</button>'+
 
     '<section class="bloque"><h3>Recordatorios</h3>'+
-    '<div class="ajuste"><label class="interruptor"><input type="checkbox" data-a-cambio="notif"'+(pr.notificaciones && permiso === 'granted' ? ' checked' : '')+(permiso === 'no-disponible' ? ' disabled' : '')+'> Avisos del sistema</label></div>'+
+    (Nativo.activo
+      ? '<div class="ajuste"><label class="interruptor"><input type="checkbox" data-a-cambio="notif"'+(pr.notificaciones && Nativo.permiso === 'granted' ? ' checked' : '')+'> Avisos en el teléfono</label></div>'+
+        (pr.notificaciones && Nativo.permiso === 'granted' ? '<div class="ajuste"><span>Avisos a la hora exacta</span>'+
+          (Nativo.exactas === 'granted' ? '<b>Permitidos</b>' : '<button class="btn btn-ghost" style="min-height:40px;padding:8px 16px" data-a="nativo-exactas">Permitir</button>')+'</div>'+
+          (Nativo.exactas === 'granted' ? '' : '<p class="ayuda" style="margin-top:8px">Sin este permiso, Android puede retrasar algunos avisos unos minutos.</p>') : '')
+      : '<div class="ajuste"><label class="interruptor"><input type="checkbox" data-a-cambio="notif"'+(pr.notificaciones && permiso === 'granted' ? ' checked' : '')+(permiso === 'no-disponible' ? ' disabled' : '')+'> Avisos del sistema</label></div>')+
     (S.avisoPermiso ? '<p class="aviso" style="margin-top:12px">'+esc(S.avisoPermiso)+'</p>' : '')+
     '<div class="ajuste"><span>Volver a preguntar a los</span>'+sel('intervalo', [[15,'15 min'],[30,'30 min'],[60,'60 min']])+'</div>'+
     '<div class="ajuste"><span>Repeticiones por actividad</span>'+sel('reavisos', [[0,'Ninguna'],[1,'Una'],[2,'Dos']])+'</div>'+
     '<div class="ajuste"><span>Máximo de avisos al día</span>'+sel('maxDia', [[6,'6'],[12,'12'],[20,'20']])+'</div>'+
-    '<p class="ayuda" style="margin-top:10px">Los avisos llegan mientras VITALIA esté abierta o en segundo plano en este dispositivo. Para recibirlos con la app cerrada se necesita el servidor de notificaciones de la siguiente fase.</p></section>'+
+    '<p class="ayuda" style="margin-top:10px">'+(Nativo.activo
+      ? 'Los avisos llegan aunque VITALIA esté cerrada'+(Nativo.programados ? '; ahora hay '+Nativo.programados+' programados para hoy y los próximos dos días' : '')+'. Puedes responder desde la misma notificación.'
+      : 'Los avisos llegan mientras VITALIA esté abierta o en segundo plano. Con la app de Android llegan aunque esté cerrada.')+'</p></section>'+
 
     '<section class="bloque"><h3>Respaldo</h3>'+
     '<p class="ayuda">Tus datos se guardan solo en este dispositivo'+(Store.persistente ? '' : ' (ahora mismo, ni eso: este navegador no los conserva)')+'. Descarga un respaldo de vez en cuando o úsalo para pasar tus datos a otro dispositivo. Llevas '+S.totalEventos+' respuestas registradas.</p>'+
     (imp ? '<p class="aviso" style="margin-top:12px">Este respaldo es del '+esc(new Date(imp.exportado).toLocaleDateString('es-CO',{day:'numeric',month:'long',year:'numeric'}))+'. Importarlo reemplaza todos los datos que tienes ahora en este dispositivo.</p>'+
       '<div class="pie"><button class="btn btn-ghost" data-a="imp-cancelar">Cancelar</button><button class="btn btn-primary" data-a="imp-confirmar">Reemplazar mis datos</button></div>'
-     : '<div class="pie"><button class="btn btn-ghost" data-a="importar">Importar</button><button class="btn btn-primary" data-a="exportar">Descargar respaldo</button></div>')+
+     : '<div class="pie"><button class="btn btn-ghost" data-a="importar">Importar</button><button class="btn btn-primary" data-a="exportar">'+(Nativo.activo ? 'Guardar respaldo' : 'Descargar respaldo')+'</button></div>')+
     '<input type="file" id="archivo-importar" accept="application/json,.json" hidden></section>'+
 
     '<section class="bloque"><h3>Borrar datos</h3><p class="ayuda" style="margin-bottom:12px">Elimina tu perfil, agenda, registros y diario de este dispositivo.</p>'+
     '<button class="btn btn-ghost btn-wide peligro" data-a="borrar" style="box-shadow:inset 0 0 0 2px currentColor">'+
     (S.confirmarBorrado ? 'Toca otra vez para borrar todo' : 'Borrar todos mis datos')+'</button></section>'+
-    '<p class="version">VITALIA '+VERSION+'</p>';
+    '<p class="version">VITALIA '+VERSION+(Nativo.activo ? ' para Android' : '')+'</p>';
 }
 
 /* ---------- Evaluación inicial ---------- */
@@ -643,6 +988,15 @@ async function exportar(){
   var datos = await Store.exportar();
   var texto = JSON.stringify(datos, null, 2);
   var nombre = 'vitalia-respaldo-'+hoyKey()+'.json';
+  if (Nativo.activo) {
+    try {
+      var r = await Nativo.plugin('Filesystem').writeFile({path:nombre, data:texto, directory:'CACHE', encoding:'utf8'});
+      await Nativo.plugin('Share').share({title:'Respaldo de VITALIA', files:[r.uri], dialogTitle:'Guardar o enviar el respaldo'});
+    } catch (e) {
+      if (!/cancel/i.test(String(e && (e.message || e.errorMessage)))) { mostrarToast('No se pudo compartir el respaldo.'); renderToast(); }
+    }
+    return;
+  }
   var blob = new Blob([texto], {type:'application/json'});
   if (S.descargas) {
     try { await S.descargas.save({filename:nombre, data:blob}); mostrarToast('Respaldo guardado.'); }
@@ -675,20 +1029,23 @@ async function confirmarImportacion(){
    ========================================================= */
 function navHTML(){
   var t = [['hoy','Hoy'],['agenda','Agenda'],['progreso','Progreso'],['plan','Plan'],['perfil','Perfil']];
-  return '<div class="in">'+t.map(function(x){ return '<button data-a="tab" data-tab="'+x[0]+'"'+(S.tab === x[0] ? ' aria-current="page"' : '')+'>'+x[1]+'</button>'; }).join('')+'</div>';
+  var actual = S.tab === 'ayuno' ? 'plan' : S.tab;
+  return '<div class="in">'+t.map(function(x){ return '<button data-a="tab" data-tab="'+x[0]+'"'+(actual === x[0] ? ' aria-current="page"' : '')+'>'+x[1]+'</button>'; }).join('')+'</div>';
 }
 function render(){
   var app = $('#app'), nav = $('#nav');
   if (S.onboarding) { nav.hidden = true; app.innerHTML = bannerHTML()+onboardingHTML(); renderToast(); return; }
   nav.hidden = false; nav.innerHTML = navHTML();
   var v = '';
-  if (S.tab === 'hoy') v = cabeceraHTML()+heroHTML()+sugerenciaHTML()+diaHTML()+diarioHTML();
+  if (S.tab === 'hoy') v = cabeceraHTML()+heroHTML()+ayunoTarjetaHTML()+sugerenciaHTML()+diaHTML()+diarioHTML();
+  else if (S.tab === 'ayuno') v = ayunoVistaHTML();
   else if (S.tab === 'plan') v = planHTML();
   else if (S.tab === 'agenda') v = agendaHTML();
   else if (S.tab === 'progreso') v = progresoHTML();
   else v = perfilHTML();
   app.innerHTML = bannerHTML()+v;
   renderToast();
+  Nativo.reprogramar();
 }
 async function guardarDiario(){ await Store.set('diario:'+S.dia.fecha, S.diario); }
 var notaTimer = null;
@@ -702,6 +1059,7 @@ document.addEventListener('click', async function(e){
       if (b.dataset.tab === 'agenda') S.edicion = JSON.parse(JSON.stringify(S.plantillas));
       if (b.dataset.tab !== 'plan') S.recienCreado = false;
       S.tab = b.dataset.tab; S.abierto = S.posponerDe = S.horaDe = null; S.importPendiente = null;
+      S.ayunoAccion = null; S.confirmarPausa = false; if (b.dataset.tab === 'ayuno' && !S.ayuno.activo) S.ayunoFlujo = null;
       render(); window.scrollTo(0,0); break;
     case 'abrir': S.abierto = S.abierto === id ? null : id; S.posponerDe = S.horaDe = null; render(); break;
     case 'hacer': await accion(id, b.dataset.e); break;
@@ -725,6 +1083,65 @@ document.addEventListener('click', async function(e){
       await guardarDia(); calcularSugerencias();
       mostrarToast(frase('Listo: '+minuscula(pl.nombre)+' ahora a las '+fmtHora(pl.hora))); render(); break;
     }
+    case 'sug-ayuno':
+      S.ayunoFlujo = {paso:'vista', nivel:b.dataset.nivel, fin:S.ayuno.fin, cond:{}};
+      S.descartadas.__respondidaEl = S.dia.fecha; await Store.set('descartadas', S.descartadas);
+      S.tab = 'ayuno'; render(); window.scrollTo(0,0); break;
+    case 'ayuno-ir-pausa':
+      S.descartadas.__respondidaEl = S.dia.fecha; await Store.set('descartadas', S.descartadas);
+      S.ayunoFlujo = null; S.confirmarPausa = true; S.tab = 'ayuno'; render(); window.scrollTo(0,0); break;
+    case 'ayuno-iniciar': {
+      var ms = b.dataset.hora ? msHoy(b.dataset.hora) : Date.now();
+      var antesA = JSON.stringify(S.ayunos);
+      var nueva = Ayuno.nueva(S.ayuno, hoyKey(new Date(ms)), ms);
+      S.ayunos.push(nueva); await guardarAyunos(); S.ayunoAccion = null;
+      mostrarToast(frase('Ayuno iniciado. Termina a las '+fmtHora(hhmmDeMs(Ayuno.progreso(nueva, ms).finPrevisto))), null, antesA); render(); break;
+    }
+    case 'ayuno-omitir': {
+      var antesO = JSON.stringify(S.ayunos);
+      S.ayunos.push(Ayuno.omitida(S.ayuno, S.dia.fecha)); await guardarAyunos();
+      mostrarToast('Anotado: hoy no hay ayuno. Mañana seguimos.', null, antesO); render(); break;
+    }
+    case 'ayuno-accion': S.ayunoAccion = b.dataset.v; render(); break;
+    case 'ayuno-cancelar': S.ayunoAccion = null; render(); break;
+    case 'ayuno-snooze': S.ayunoSnooze = Date.now() + 30*60000; render(); break;
+    case 'ayuno-cerrar':
+    case 'ayuno-hora-fin': {
+      var sc = Ayuno.enCurso(S.ayunos); if (!sc) return;
+      var fin = Date.now();
+      if (a === 'ayuno-hora-fin') {
+        var hv = $('#ayuno-hora').value; if (!hv) return;
+        fin = msHoy(hv);
+        if (fin > Date.now()) { mostrarToast('Esa hora todavía no ha llegado.'); renderToast(); return; }
+        if (fin < sc.inicio) { mostrarToast('Esa hora es anterior al inicio del ayuno.'); renderToast(); return; }
+      }
+      var antesC = JSON.stringify(S.ayunos);
+      Ayuno.cerrar(sc, fin); await guardarAyunos(); S.ayunoAccion = null;
+      mostrarToast(sc.estado === 'completado' ? frase('Ayuno completo: '+fmtDur(sc.fin - sc.inicio)+'. Buen trabajo')
+                                              : 'Ayuno de '+fmtDur(sc.fin - sc.inicio)+'. Anotado; mañana lo intentamos de nuevo.', null, antesC);
+      render(); break;
+    }
+    case 'ayuno-hora-inicio': {
+      var hi = $('#ayuno-hora').value; if (!hi) return;
+      if (aMin(hi) > ahoraMin()) { mostrarToast('Esa hora todavía no ha llegado.'); renderToast(); return; }
+      var antesI = JSON.stringify(S.ayunos), msI = msHoy(hi);
+      var ni = Ayuno.nueva(S.ayuno, S.dia.fecha, msI); S.ayunos.push(ni); await guardarAyunos(); S.ayunoAccion = null;
+      mostrarToast(frase('Ayuno iniciado. Termina a las '+fmtHora(hhmmDeMs(Ayuno.progreso(ni, msI).finPrevisto))), null, antesI); render(); break;
+    }
+    case 'af-paso': S.ayunoFlujo.paso = b.dataset.paso; render(); window.scrollTo(0,0); break;
+    case 'af-salir': S.ayunoFlujo = null; S.tab = S.ayuno.activo ? 'ayuno' : 'plan'; render(); window.scrollTo(0,0); break;
+    case 'af-chequeo': {
+      var alguna = Object.keys(S.ayunoFlujo.cond).some(function(k){ return S.ayunoFlujo.cond[k]; });
+      S.ayunoFlujo.paso = alguna ? 'bloqueado' : 'nivel'; render(); window.scrollTo(0,0); break;
+    }
+    case 'af-vista':
+      if (!Ayuno.finValido(S.ayunoFlujo.fin)) { $('#af-error').textContent = 'Elige una hora de cierre entre la 1:00 p. m. y las 11:00 p. m.'; return; }
+      S.ayunoFlujo.paso = 'vista'; render(); window.scrollTo(0,0); break;
+    case 'af-editar': S.ayunoFlujo = {paso:'nivel', nivel:S.ayuno.nivel, fin:S.ayuno.fin, cond:{}}; render(); window.scrollTo(0,0); break;
+    case 'af-activar': await activarAyuno(); break;
+    case 'ayuno-pausa': S.confirmarPausa = true; render(); break;
+    case 'ayuno-pausa-no': S.confirmarPausa = false; render(); break;
+    case 'ayuno-pausa-si': await pausarAyuno(); break;
     case 'sug-descartar':
       S.descartadas[id] = S.dia.fecha; S.descartadas.__respondidaEl = S.dia.fecha; await Store.set('descartadas', S.descartadas);
       calcularSugerencias(); render(); break;
@@ -777,14 +1194,16 @@ document.addEventListener('click', async function(e){
       mostrarToast('Cambios guardados.'); render(); break;
     }
     case 'exportar': await exportar(); break;
+    case 'nativo-exactas': await Nativo.pedirExactas(); render(); break;
     case 'importar': { var f = document.getElementById('archivo-importar'); if (f) f.click(); break; }
     case 'imp-cancelar': S.importPendiente = null; render(); break;
     case 'imp-confirmar': await confirmarImportacion(); break;
     case 'borrar':
       if (!S.confirmarBorrado) { S.confirmarBorrado = true; render(); return; }
       await Store.borrarTodo();
+      if (Nativo.activo) { try { var pn = await Nativo.plugin('LocalNotifications').getPending(); if (pn.notifications.length) await Nativo.plugin('LocalNotifications').cancel({notifications:pn.notifications.map(function(n){ return {id:n.id}; })}); } catch (e) {} Nativo.firma = null; }
       Object.assign(S, {perfil:null, plantillas:[], pesos:[], dia:null, historial:[], diarios:[], diario:{}, sugerencias:[], descartadas:{},
-        prefs:Object.assign({}, Recordatorios.PREDETERMINADO), tab:'hoy', totalEventos:0, confirmarBorrado:false,
+        prefs:Object.assign({}, Recordatorios.PREDETERMINADO), tab:'hoy', ayuno:{activo:false}, ayunos:[], ayunoFlujo:null, totalEventos:0, confirmarBorrado:false,
         onboarding:{paso:0, datos:datosIniciales()}});
       ocultarToast(); render(); window.scrollTo(0,0); break;
   }
@@ -807,7 +1226,14 @@ function alCambiar(e){
       if (eraDefecto) { pl.nombre = TIPOS[t.value].n; render(); }
     } else pl[t.dataset.ag] = t.value;
   }
-  if (t.dataset.pref && e.type === 'change') { S.prefs[t.dataset.pref] = Number(t.value); Store.set('prefs', S.prefs); }
+  if (t.dataset.afCond && S.ayunoFlujo) S.ayunoFlujo.cond[t.dataset.afCond] = t.checked;
+  if (t.dataset.afNivel && S.ayunoFlujo && e.type === 'change') { S.ayunoFlujo.nivel = t.dataset.afNivel; render(); }
+  if (t.hasAttribute('data-af-fin') && S.ayunoFlujo) {
+    S.ayunoFlujo.fin = t.value;
+    var vv = Ayuno.finValido(t.value) ? Ayuno.ventana(S.ayunoFlujo) : null, el = document.getElementById('af-ventana');
+    if (el) el.textContent = vv ? frase('Tu ventana de comida sería de '+fmtHora(vv.inicio)+' a '+fmtHora(vv.fin)) : 'Elige una hora entre la 1:00 p. m. y las 11:00 p. m.';
+  }
+  if (t.dataset.pref && e.type === 'change') { S.prefs[t.dataset.pref] = Number(t.value); Store.set('prefs', S.prefs); Nativo.reprogramar(); }
   if (t.dataset.aCambio === 'notif' && e.type === 'change') activarNotificaciones(t.checked);
   if (t.hasAttribute('data-diario-nota')) {
     S.diario.nota = t.value;
@@ -831,21 +1257,26 @@ async function cargar(){
   S.pesos = await Store.get('pesos') || [];
   S.prefs = Object.assign({}, Recordatorios.PREDETERMINADO, await Store.get('prefs') || {});
   S.descartadas = await Store.get('descartadas') || {};
+  S.ayuno = await Store.get('ayuno') || {activo:false};
+  S.ayunos = await Store.get('ayunos') || [];
   S.totalEventos = await Store.contarEventos();
   if (!S.perfil) { S.onboarding = {paso:0, datos:datosIniciales()}; return; }
   await prepararDia();
 }
 (async function iniciar(){
   await Store.abrir();
+  await Nativo.iniciar();
   await cargar();
+  Nativo.listo = true;
   render();
   if (S.perfil) iniciarReloj();
+  await Nativo.procesarCola();
 
   // Acción llegada desde una notificación (?id=...&accion=...)
   var q = new URLSearchParams(location.search);
   if (q.get('id') && q.get('accion') && S.perfil) { await accionExterna(q.get('id'), q.get('accion')); history.replaceState(null, '', location.pathname); }
 
-  if ('serviceWorker' in navigator && !window.VITALIA_PORTABLE && /^https?:$/.test(location.protocol)) {
+  if ('serviceWorker' in navigator && !window.VITALIA_PORTABLE && !Nativo.activo && /^https?:$/.test(location.protocol)) {
     navigator.serviceWorker.register('sw.js').catch(function(){});
     navigator.serviceWorker.addEventListener('message', function(e){
       if (e.data && e.data.tipo === 'accion') accionExterna(e.data.id, e.data.accion);

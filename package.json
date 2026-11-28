@@ -1,0 +1,24 @@
+{
+  "name": "vitalia",
+  "version": "1.2.0",
+  "private": true,
+  "description": "VITALIA: acompañamiento diario de hábitos saludables (PWA y app Android).",
+  "scripts": {
+    "pruebas": "node pruebas/nucleo.test.js",
+    "www": "node scripts/preparar-www.mjs",
+    "android:preparar": "npm run www && npx cap add android && npx capacitor-assets generate --android && node scripts/configurar-android.mjs && npx cap sync android",
+    "android:sincronizar": "npm run www && npx cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.6.2",
+    "@capacitor/app": "8.1.2",
+    "@capacitor/core": "8.6.2",
+    "@capacitor/filesystem": "8.1.5",
+    "@capacitor/local-notifications": "8.3.1",
+    "@capacitor/share": "8.0.3"
+  },
+  "devDependencies": {
+    "@capacitor/assets": "4.0.0",
+    "@capacitor/cli": "8.6.2"
+  }
+}

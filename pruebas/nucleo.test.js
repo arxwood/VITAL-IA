@@ -3,7 +3,7 @@
 const fs = require('fs'), path = require('path'), vm = require('vm');
 const ctx = vm.createContext({console, Set, Map, Math, Date, Number, String, Object, Array, isNaN, parseFloat});
 vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'js', 'nucleo.js'), 'utf8'), ctx);
-const {Nutricion, Agenda, Recordatorios, Aprendizaje, Tendencia, aMin, deMin, fmtHora, frase, sumarDias, plantillasDesde, resumenDia} = ctx;
+const {Nutricion, Agenda, Recordatorios, Aprendizaje, Tendencia, Ayuno, Guia, Programador, msDe, HORA_MS, aMin, deMin, fmtHora, fmtDur, frase, sumarDias, plantillasDesde, resumenDia} = ctx;
 
 let fallas = 0, total = 0;
 function prueba(nombre, fn){ total++; try { fn(); console.log('  ✓ '+nombre); } catch (e) { fallas++; console.log('  ✗ '+nombre+'\n      '+e.message); } }
@@ -152,6 +152,124 @@ prueba('Plantillas iniciales ordenadas y con todos los días', () => {
 prueba('Resumen del día', () => {
   const it = Agenda.generar(pl, '2026-11-27', null); Agenda.aplicar(it[0], 'completada', {hora:'08:00'}, aMin('08:00')); Agenda.cerrarDia(it);
   const r = resumenDia(it); igual(r.hechas, 1); igual(r.sinConfirmar, 1);
+});
+
+console.log('\nAyuno');
+const cfg16 = {activo:true, nivel:'16:8', fin:'19:00'};
+const dia = [{id:'d', tipo:'desayuno', nombre:'Desayuno', hora:'07:30'}, {id:'h', tipo:'hidratacion', nombre:'Agua', hora:'09:30'},
+  {id:'a', tipo:'almuerzo', nombre:'Almuerzo', hora:'12:30'}, {id:'m', tipo:'merienda', nombre:'Merienda', hora:'16:00'},
+  {id:'c', tipo:'cena', nombre:'Cena', hora:'20:00'}, {id:'z', tipo:'descanso', nombre:'Dormir', hora:'22:30'}];
+prueba('Ventana 16:8 que cierra a las 7:00 p. m. abre a las 11:00 a. m.', () => { const v = Ayuno.ventana(cfg16); igual(v.inicio, '11:00'); igual(v.fin, '19:00'); });
+prueba('Ventana 12:12 que cierra a las 7:30 p. m. abre a las 7:30 a. m.', () => igual(Ayuno.ventana({nivel:'12:12', fin:'19:30'}).inicio, '07:30'));
+prueba('16:8: el desayuno se quita (choca con el almuerzo), la cena pasa a 6:30 p. m., agua y sueño no cambian', () => {
+  const r = Ayuno.ajustarComidas(dia, cfg16);
+  const porId = Object.fromEntries(r.plantillas.map(p => [p.id, p.hora]));
+  igual(porId.d, undefined, 'desayuno'); igual(porId.a, '12:30'); igual(porId.m, '16:00'); igual(porId.c, '18:30'); igual(porId.h, '09:30'); igual(porId.z, '22:30');
+  igual(r.cambios.length, 2);
+});
+prueba('12:12 con la agenda dentro de la ventana: ningún cambio', () => {
+  const r = Ayuno.ajustarComidas(dia.map(p => p.id === 'c' ? {...p, hora:'19:00'} : p), {nivel:'12:12', fin:'19:30'});
+  igual(r.cambios.length, 0);
+});
+prueba('No se ofrece ayuno con embarazo, TCA, condición médica o IMC bajo', () => {
+  igual(Ayuno.elegible(mujer).ok, true);
+  ['embarazo','lactancia','tca','medica'].forEach(k => igual(Ayuno.elegible({...mujer, seguridad:{[k]:true}}).ok, false, k));
+  igual(Ayuno.elegible({...mujer, peso:45}).ok, false, 'imc');
+});
+prueba('El ayuno no se da por terminado sin confirmación: sigue «en curso» después de 16 h', () => {
+  const s = Ayuno.nueva(cfg16, '2026-11-27', 0); const e = Ayuno.estado(cfg16, [s], 17*HORA_MS, '2026-11-28', aMin('11:00'));
+  igual(e.modo, 'listo'); igual(s.estado, 'en_curso');
+});
+prueba('Cerrar a las 16 h = completo; a las 10 h = terminado antes', () => {
+  const a = Ayuno.nueva(cfg16, 'x', 0); Ayuno.cerrar(a, 16*HORA_MS); igual(a.estado, 'completado');
+  const b = Ayuno.nueva(cfg16, 'x', 0); Ayuno.cerrar(b, 10*HORA_MS); igual(b.estado, 'roto');
+});
+prueba('Tolerancia de 15 min: 15 h 50 min cuenta como completo', () => { const a = Ayuno.nueva(cfg16, 'x', 0); Ayuno.cerrar(a, 15*HORA_MS + 50*60000); igual(a.estado, 'completado'); });
+prueba('No se puede cerrar antes de haber empezado', () => igual(Ayuno.cerrar(Ayuno.nueva(cfg16, 'x', 5*HORA_MS), 4*HORA_MS), false));
+prueba('Sin cerrar en 24 h queda «sin confirmar»', () => {
+  const s = Ayuno.nueva(cfg16, 'x', 0); Ayuno.vencer([s], 25*HORA_MS); igual(s.estado, 'no_confirmado');
+});
+prueba('Al cerrar la ventana pide iniciar el ayuno; antes, muestra la ventana', () => {
+  igual(Ayuno.estado(cfg16, [], 0, '2026-11-27', aMin('19:05')).modo, 'iniciar');
+  igual(Ayuno.estado(cfg16, [], 0, '2026-11-27', aMin('15:00')).modo, 'ventana');
+  igual(Ayuno.estado(cfg16, [Ayuno.omitida(cfg16, '2026-11-27')], 0, '2026-11-27', aMin('20:00')).modo, 'ventana');
+});
+function sesiones(nivel, estados){ return estados.map((e, k) => ({id:'s'+k, fecha:sumarDias('2026-11-27', -(k+1)), nivel, objetivoH:14, estado:e})); }
+prueba('5 de 5 completos y sin hambre alta: propone subir de 14:10 a 16:8', () => {
+  const r = Ayuno.evaluarNivel(sesiones('14:10', Array(5).fill('completado')), [], {nivel:'14:10'}, '2026-11-27');
+  igual(r.tipo, 'ayuno-subir'); igual(r.a, '16:8');
+});
+prueba('3 terminados antes: propone bajar de 14:10 a 12:12', () => {
+  const r = Ayuno.evaluarNivel(sesiones('14:10', ['roto','completado','roto','completado','roto']), [], {nivel:'14:10'}, '2026-11-27');
+  igual(r.tipo, 'ayuno-bajar'); igual(r.a, '12:12');
+});
+prueba('Mucha hambre 3 días en el diario: propone bajar aunque se completen', () => {
+  const diarios = [1,2,3].map(k => ({fecha:sumarDias('2026-11-27', -k), d:{hambre:'Mucha'}}));
+  igual(Ayuno.evaluarNivel(sesiones('14:10', Array(5).fill('completado')), diarios, {nivel:'14:10'}, '2026-11-27').tipo, 'ayuno-bajar');
+});
+prueba('En 12:12 con dificultad: propone pausar, no bajar', () => {
+  igual(Ayuno.evaluarNivel(sesiones('12:12', ['roto','roto','roto','completado','completado']), [], {nivel:'12:12'}, '2026-11-27').tipo, 'ayuno-pausa');
+});
+prueba('Con menos de 5 ayunos no evalúa', () => igual(Ayuno.evaluarNivel(sesiones('14:10', Array(4).fill('completado')), [], {nivel:'14:10'}, '2026-11-27'), null));
+prueba('En 16:8 no propone subir más', () => igual(Ayuno.evaluarNivel(sesiones('16:8', Array(6).fill('completado')), [], {nivel:'16:8'}, '2026-11-27'), null));
+prueba('Duración legible', () => { igual(fmtDur(14*HORA_MS + 5*60000), '14 h 05 min'); igual(fmtDur(45*60000), '45 min'); });
+
+console.log('\nGuía');
+prueba('Reparte la meta: 1.750 kcal en desayuno, almuerzo y cena (pesos 1; 1,2; 1)', () => {
+  const plan = Nutricion.plan(hombre), it = Agenda.generar(dia.filter(p => p.id !== 'm'), '2026-11-27', null);
+  const al = Guia.metaComida(it.find(i => i.tipo === 'almuerzo'), it, plan), de = Guia.metaComida(it.find(i => i.tipo === 'desayuno'), it, plan);
+  igual(al.kcal, 660); igual(de.kcal, 550);
+});
+prueba('Si una comida se marca «hoy no», las demás se reparten la meta', () => {
+  const plan = Nutricion.plan(hombre), it = Agenda.generar(dia.filter(p => p.id !== 'm'), '2026-11-27', null);
+  Agenda.aplicar(it.find(i => i.tipo === 'desayuno'), 'no_realizada', {}, 600);
+  igual(Guia.metaComida(it.find(i => i.tipo === 'almuerzo'), it, plan).kcal, 950);
+});
+prueba('Sin metas de calorías en modo supervisado', () => {
+  const plan = Nutricion.plan({...mujer, seguridad:{embarazo:true}}), it = Agenda.generar(dia, '2026-11-27', null);
+  igual(Guia.metaComida(it[0], it, plan), null);
+});
+prueba('Primera comida tras el ayuno: consejo específico', () => cierto(Guia.consejo({tipo:'almuerzo'}, true).includes('después del ayuno')));
+
+console.log('\nProgramador de avisos (Android)');
+const prefsA = {notificaciones:true, intervalo:30, reavisos:1, maxDia:12};
+const plA = [{id:'d', tipo:'desayuno', nombre:'Desayuno', hora:'07:30'}, {id:'a', tipo:'almuerzo', nombre:'Almuerzo', hora:'12:30'},
+             {id:'g', tipo:'ejercicio', nombre:'Gimnasio', hora:'18:00', dias:[1,3,5]}];
+function plan(horaAhora, mod){
+  const it = Agenda.generar(plA, '2026-11-27', null); if (mod) mod(it);
+  return Programador.planificar({fecha:'2026-11-27', items:it, plantillas:plA, ahoraMs:msDe('2026-11-27', horaAhora), prefs:prefsA, ayuno:{activo:false}, ayunos:[]});
+}
+prueba('A las 6:00 programa hoy: desayuno 7:30 y 8:00, almuerzo, gimnasio (viernes)', () => {
+  const hoy = plan('06:00').filter(n => n.fecha === '2026-11-27');
+  igual(hoy.length, 6); igual(hoy[0].titulo, '¿Ya desayunaste?'); igual(hoy[1].at - hoy[0].at, 30*60000);
+});
+prueba('Lo ya respondido no se avisa', () => {
+  const p = plan('06:00', it => Agenda.aplicar(it[0], 'completada', {hora:'06:00'}, aMin('06:00')));
+  igual(p.filter(n => n.fecha === '2026-11-27' && n.tipoAct === 'desayuno').length, 0);
+});
+prueba('Lo pasado no se programa; lo pendiente conserva su repetición futura', () => {
+  const p = plan('07:45', it => Agenda.vencer(it, aMin('07:45'))).filter(n => n.fecha === '2026-11-27' && n.tipoAct === 'desayuno');
+  igual(p.length, 1); igual(p[0].at, msDe('2026-11-27','08:00'));
+});
+prueba('Programa también los próximos días respetando sus días (sábado sin gimnasio)', () => {
+  const sab = plan('06:00').filter(n => n.fecha === '2026-11-28');
+  igual(sab.length, 4); cierto(!sab.some(n => n.tipoAct === 'ejercicio'), 'sin gimnasio');
+});
+prueba('Respeta el máximo de avisos por día', () => {
+  const p = Programador.planificar({fecha:'2026-11-27', items:Agenda.generar(plA, '2026-11-27', null), plantillas:plA, ahoraMs:msDe('2026-11-27','06:00'), prefs:{...prefsA, maxDia:2}, ayuno:{activo:false}, ayunos:[]});
+  igual(p.filter(n => n.fecha === '2026-11-27').length, 2);
+});
+prueba('Ayuno en curso: avisa cuando abre la ventana; y avisa el inicio de los próximos días', () => {
+  const cfg = {activo:true, nivel:'14:10', fin:'19:00'};
+  const s = Ayuno.nueva(cfg, '2026-11-26', msDe('2026-11-26','19:30'));
+  const p = Programador.planificar({fecha:'2026-11-27', items:[], plantillas:[], ahoraMs:msDe('2026-11-27','06:00'), prefs:prefsA, ayuno:cfg, ayunos:[s]}).filter(n => n.tipo === 'ayuno');
+  igual(p[0].at, msDe('2026-11-27','09:30')); igual(p[0].titulo, 'Tu ventana de comida está abierta');
+  cierto(p.some(n => n.at === msDe('2026-11-28','19:00')), 'inicio mañana');
+});
+prueba('Si hoy ya hubo ayuno (o se omitió), no avisa el inicio de hoy', () => {
+  const cfg = {activo:true, nivel:'12:12', fin:'19:00'};
+  const p = Programador.planificar({fecha:'2026-11-27', items:[], plantillas:[], ahoraMs:msDe('2026-11-27','10:00'), prefs:prefsA, ayuno:cfg, ayunos:[Ayuno.omitida(cfg, '2026-11-27')]});
+  cierto(!p.some(n => n.at === msDe('2026-11-27','19:00')), 'sin aviso hoy');
 });
 
 console.log('\n'+(total - fallas)+' de '+total+' pruebas superadas'+(fallas ? ', '+fallas+' fallidas' : '')+'.\n');

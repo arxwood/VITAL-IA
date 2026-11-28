@@ -1,0 +1,15 @@
+{
+  "appId": "co.vitalia.app",
+  "appName": "VITALIA",
+  "webDir": "www",
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "native",
+      "initialViewportFitValueHint": "cover"
+    },
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_vitalia",
+      "iconColor": "#2F6B4F"
+    }
+  }
+}
