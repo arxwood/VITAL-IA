@@ -1,4 +1,4 @@
-# VITALIA 1.2
+# VITALIA 1.3
 
 Acompañamiento diario de hábitos saludables. Funciona como aplicación web instalable (PWA) y como app de Android (APK), con el mismo código: HTML, CSS y JavaScript propios, sin inteligencia artificial externa.
 
@@ -34,12 +34,13 @@ GitHub compila el APK por ti cada vez que subes cambios; no necesitas Android St
 ```
 index.html               Página principal
 css/estilos.css          Estilos (modo claro y oscuro)
+js/alimentos.js          Base de alimentos colombianos, platos típicos y propuestas
 js/nucleo.js             Motores: nutrición, agenda, ayuno, guía, recordatorios, programador de avisos, aprendizaje, tendencia
 js/app.js                Interfaz, almacenamiento (IndexedDB), avisos y respaldo
 sw.js                    Service Worker: sin conexión y botones de las notificaciones
 manifest.webmanifest     Datos para instalar la app
 iconos/                  Íconos de la app
-pruebas/nucleo.test.js   67 pruebas del núcleo con casos de referencia
+pruebas/nucleo.test.js   90 pruebas del núcleo con casos de referencia
 construir_portable.py    Genera vitalia-portable.html a partir de los archivos anteriores
 package.json             Dependencias de la app Android (Capacitor)
 capacitor.config.json    Configuración de la app Android
@@ -78,9 +79,24 @@ Comprueban, entre otras cosas, la ecuación de Mifflin-St Jeor con casos calcula
 | Ayuno: subir de nivel | 5 ayunos completos en 7 días al mismo nivel y hambre «mucha» en el diario como máximo 1 día |
 | Ayuno: bajar o pausar | 3 ayunos terminados antes de tiempo o 3 días con hambre «mucha»; en 12:12 se propone pausar |
 | Ayuno: agenda | Las comidas fuera de la ventana se mueven a su apertura o a 30 minutos antes del cierre; si una movida queda a menos de 2 horas de otra, se propone quitarla. Al pausar, la agenda vuelve a como estaba |
+| Primera meta | 5, 7 o 10 % del peso (redondeado a medio kilo), nunca por debajo de la meta final ni de un IMC de 18,5 |
+| Meta lograda | Cuando la tendencia de peso (no un solo pesaje) llega a la meta. Se proponen 4 semanas de mantenimiento |
+| Método de la mano | Por comida: mujer 1 palma de proteína, 1 puño de carbohidrato, 1 mano de verdura y 1 pulgar de grasa; hombre, el doble. Para bajar, 1 puño menos al día (2 en hombres) |
+| «¿Qué como ahora?» | Ajusta la porción del acompañante para acercarse a lo que falta; prefiere opciones con proteína suficiente, económicas y no repetidas en 3 días. Si falta menos de 150 kcal, no propone otra comida |
+| Día de VITALIA | De 4:00 a. m. a 4:00 a. m. |
 | Guía por comida | La meta del día se reparte entre las comidas programadas (desayuno 1; almuerzo 1,2; cena 1; merienda 0,5) |
 
 Todas las reglas están en `js/nucleo.js` (objetos `REGLAS`, `CONDICIONES`, `PESOS` y `PREDETERMINADO`) para revisarlas o ajustarlas.
+
+## Novedades de la 1.3
+
+- **Comida de hoy:** cuánto llevas y cuánto te falta (calorías y proteína, o porciones con la mano).
+- **«¿Qué como ahora?»:** tres propuestas colombianas ajustadas a lo que te falta para esa comida, a tus preferencias y sin repetir lo de los últimos días.
+- **Registro en dos toques:** al confirmar una comida, VITALIA pregunta qué comiste. Puedes elegir un plato típico y ajustarlo, armar tu plato con porciones caseras (pocillo, palma, cucharada) o contar con la mano. Siempre puedes responder «Ahora no».
+- **Método de la mano** como alternativa a contar calorías, y preferencias: vegetariano, sin cerdo, sin pescado, sin lácteos, sin huevo.
+- **Metas por etapas:** primero bajar entre 5 y 10 %. Al lograrlo (según la tendencia, no un solo pesaje), VITALIA propone 4 semanas de mantenimiento antes de la siguiente meta.
+- **El día termina a las 4:00 a. m.:** acostarse a las 12:30 a. m. o una cena tardía cuentan como parte del día anterior.
+- Con antecedente de trastorno de la conducta alimentaria, VITALIA no muestra números de comida ni pide registrar: guía con la forma de armar el plato.
 
 ## Novedades de la 1.2
 
@@ -94,6 +110,10 @@ Todas las reglas están en `js/nucleo.js` (objetos `REGLAS`, `CONDICIONES`, `PES
 - Ayuno intermitente guiado: configuración con revisión de seguridad, vista previa de cómo queda el día, avisos de inicio y de ventana abierta, y progresión automática de nivel.
 - Instrucciones concretas en cada actividad: cuántas calorías y cuánta proteína apuntar en cada comida, cómo armar el plato y qué hacer en cada fase del ayuno.
 - La pantalla principal muestra lo más reciente por confirmar, no lo más antiguo.
+
+## Sobre los valores de los alimentos
+
+Los valores de `js/alimentos.js` son aproximados por porción casera, tomando como referencia la Tabla de Composición de Alimentos Colombianos del ICBF y tablas internacionales. Fueron preparados sin consultar la tabla en línea, así que conviene verificarlos con la edición vigente antes de usar la app con otras personas. Las pruebas comprueban que las calorías de cada alimento cuadren con sus proteínas, carbohidratos y grasas.
 
 ## Datos y privacidad
 

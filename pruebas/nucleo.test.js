@@ -2,8 +2,9 @@
 'use strict';
 const fs = require('fs'), path = require('path'), vm = require('vm');
 const ctx = vm.createContext({console, Set, Map, Math, Date, Number, String, Object, Array, isNaN, parseFloat});
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'js', 'alimentos.js'), 'utf8'), ctx);
 vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'js', 'nucleo.js'), 'utf8'), ctx);
-const {Nutricion, Agenda, Recordatorios, Aprendizaje, Tendencia, Ayuno, Guia, Programador, msDe, HORA_MS, aMin, deMin, fmtHora, fmtDur, frase, sumarDias, plantillasDesde, resumenDia} = ctx;
+const {Nutricion, Agenda, Recordatorios, Aprendizaje, Tendencia, Ayuno, Guia, Programador, Metas, Comer, ALIMENTOS, PLATOS, PROPUESTAS, msDe, ordenMin, desdeOrden, diaKey, HORA_MS, aMin, deMin, fmtHora, fmtDur, frase, sumarDias, plantillasDesde, resumenDia} = ctx;
 
 let fallas = 0, total = 0;
 function prueba(nombre, fn){ total++; try { fn(); console.log('  ✓ '+nombre); } catch (e) { fallas++; console.log('  ✗ '+nombre+'\n      '+e.message); } }
@@ -44,11 +45,11 @@ prueba('Las calorías de los macros cuadran con la meta (±10 kcal)', () => {
 console.log('\nAgenda');
 const pl = [{id:'a', tipo:'desayuno', nombre:'Desayuno', hora:'08:00'}, {id:'b', tipo:'almuerzo', nombre:'Almuerzo', hora:'12:30'}];
 prueba('Al llegar la hora pasa a «pendiente», nunca a «completada»', () => {
-  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.vencer(it, aMin('08:00'));
+  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.vencer(it, ordenMin('08:00'));
   igual(it[0].estado, 'pendiente'); igual(it[1].estado, 'programada');
 });
 prueba('Una hora después sigue «pendiente» si nadie responde', () => {
-  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.vencer(it, aMin('08:00')); Agenda.vencer(it, aMin('09:00'));
+  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.vencer(it, ordenMin('08:00')); Agenda.vencer(it, ordenMin('09:00'));
   igual(it[0].estado, 'pendiente');
 });
 prueba('Transiciones inválidas se rechazan', () => {
@@ -57,73 +58,77 @@ prueba('Transiciones inválidas se rechazan', () => {
   Agenda.aplicar(it[0], 'completada', {}, 500); igual(Agenda.aplicar(it[0], 'pospuesta', {min:15}, 500), false);
 });
 prueba('No se puede registrar una hora real futura', () => {
-  const it = Agenda.generar(pl, '2026-11-27', null); igual(Agenda.aplicar(it[0], 'completada', {hora:'09:00'}, aMin('08:30')), false);
+  const it = Agenda.generar(pl, '2026-11-27', null); igual(Agenda.aplicar(it[0], 'completada', {hora:'09:00'}, ordenMin('08:30')), false);
 });
 prueba('Posponer 30 min desde las 8:05 → 8:35 y vuelve a preguntar', () => {
-  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.vencer(it, aMin('08:01'));
-  Agenda.aplicar(it[0], 'pospuesta', {min:30}, aMin('08:05')); igual(it[0].horaActual, '08:35'); igual(it[0].pospuestas, 1);
-  Agenda.vencer(it, aMin('08:34')); igual(it[0].estado, 'pospuesta'); Agenda.vencer(it, aMin('08:35')); igual(it[0].estado, 'pendiente');
+  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.vencer(it, ordenMin('08:01'));
+  Agenda.aplicar(it[0], 'pospuesta', {min:30}, ordenMin('08:05')); igual(it[0].horaActual, '08:35'); igual(it[0].pospuestas, 1);
+  Agenda.vencer(it, ordenMin('08:34')); igual(it[0].estado, 'pospuesta'); Agenda.vencer(it, ordenMin('08:35')); igual(it[0].estado, 'pendiente');
 });
-prueba('Posponer cerca de medianoche no pasa de 23:59', () => {
+prueba('Posponer pasada la medianoche sigue en el mismo día de VITALIA', () => {
   const it = Agenda.generar([{id:'c', tipo:'cena', nombre:'Cena', hora:'23:30'}], '2026-11-27', null);
-  Agenda.aplicar(it[0], 'pospuesta', {min:60}, aMin('23:40')); igual(it[0].horaActual, '23:59');
+  Agenda.aplicar(it[0], 'pospuesta', {min:60}, ordenMin('23:40')); igual(it[0].horaActual, '00:40');
+});
+prueba('Posponer nunca pasa del cierre del día (3:59 a. m.)', () => {
+  const it = Agenda.generar([{id:'c', tipo:'descanso', nombre:'Dormir', hora:'03:00'}], '2026-11-27', null);
+  Agenda.aplicar(it[0], 'pospuesta', {min:60}, ordenMin('03:30')); igual(it[0].horaActual, '03:59');
 });
 prueba('Cierre del día: lo no respondido queda «sin confirmar»; lo hecho se conserva', () => {
-  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.aplicar(it[0], 'completada', {hora:'08:10'}, aMin('08:20'));
+  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.aplicar(it[0], 'completada', {hora:'08:10'}, ordenMin('08:20'));
   Agenda.cerrarDia(it); igual(it[0].estado, 'completada'); igual(it[1].estado, 'no_confirmada');
 });
-prueba('El primer día no crea lo que ya pasó', () => igual(Agenda.generar(pl, '2026-11-27', aMin('10:00')).length, 1));
+prueba('El primer día no crea lo que ya pasó', () => igual(Agenda.generar(pl, '2026-11-27', ordenMin('10:00')).length, 1));
 prueba('Respeta los días de la semana (27/11/2026 es viernes)', () => {
   const p = [{id:'x', tipo:'ejercicio', nombre:'Gimnasio', hora:'18:00', dias:[1,3,5]}, {id:'y', tipo:'caminata', nombre:'Caminata', hora:'07:00', dias:[0,6]}];
   const it = Agenda.generar(p, '2026-11-27', null); igual(it.length, 1); igual(it[0].plantillaId, 'x');
 });
 prueba('Sincronizar: agrega nuevas, quita programadas eliminadas, conserva respondidas', () => {
-  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.aplicar(it[0], 'completada', {hora:'08:00'}, aMin('08:10'));
-  const s = Agenda.sincronizar(it, [{id:'c', tipo:'cena', nombre:'Cena', hora:'19:00'}], '2026-11-27', aMin('09:00'));
+  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.aplicar(it[0], 'completada', {hora:'08:00'}, ordenMin('08:10'));
+  const s = Agenda.sincronizar(it, [{id:'c', tipo:'cena', nombre:'Cena', hora:'19:00'}], '2026-11-27', ordenMin('09:00'));
   igual(s.length, 2); cierto(s.some(i => i.plantillaId === 'a'), 'conserva la hecha'); cierto(s.some(i => i.plantillaId === 'c'), 'agrega');
 });
 
 console.log('\nRecordatorios');
 const prefs = {notificaciones:true, intervalo:30, reavisos:1, maxDia:12};
 prueba('Primer aviso al quedar pendiente, re-aviso a los 30 min y luego para', () => {
-  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.vencer(it, aMin('08:00'));
-  igual(Recordatorios.debeAvisar(it[0], aMin('08:00'), prefs, 0), true); Recordatorios.marcar(it[0], aMin('08:00'));
-  igual(Recordatorios.debeAvisar(it[0], aMin('08:20'), prefs, 1), false);
-  igual(Recordatorios.debeAvisar(it[0], aMin('08:30'), prefs, 1), true); Recordatorios.marcar(it[0], aMin('08:30'));
-  igual(Recordatorios.debeAvisar(it[0], aMin('10:00'), prefs, 2), false);
+  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.vencer(it, ordenMin('08:00'));
+  igual(Recordatorios.debeAvisar(it[0], ordenMin('08:00'), prefs, 0), true); Recordatorios.marcar(it[0], ordenMin('08:00'));
+  igual(Recordatorios.debeAvisar(it[0], ordenMin('08:20'), prefs, 1), false);
+  igual(Recordatorios.debeAvisar(it[0], ordenMin('08:30'), prefs, 1), true); Recordatorios.marcar(it[0], ordenMin('08:30'));
+  igual(Recordatorios.debeAvisar(it[0], ordenMin('10:00'), prefs, 2), false);
 });
 prueba('Respeta el máximo de avisos del día', () => {
-  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.vencer(it, aMin('08:00'));
-  igual(Recordatorios.debeAvisar(it[0], aMin('08:00'), prefs, 12), false);
+  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.vencer(it, ordenMin('08:00'));
+  igual(Recordatorios.debeAvisar(it[0], ordenMin('08:00'), prefs, 12), false);
 });
 prueba('No avisa de lo que ya se respondió', () => {
-  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.vencer(it, aMin('08:00')); Agenda.aplicar(it[0], 'no_realizada', {}, aMin('08:01'));
-  igual(Recordatorios.debeAvisar(it[0], aMin('09:00'), prefs, 0), false);
+  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.vencer(it, ordenMin('08:00')); Agenda.aplicar(it[0], 'no_realizada', {}, ordenMin('08:01'));
+  igual(Recordatorios.debeAvisar(it[0], ordenMin('09:00'), prefs, 0), false);
 });
 
 console.log('\nAprendizaje');
 function historial(hoy, n, fn){ const out = []; for (let k = 1; k <= n; k++) { const f = sumarDias(hoy, -k); const it = Agenda.generar(pl, f, null); fn(it, k); out.push({fecha:f, items:it}); } return out; }
 prueba('Desayuno real hacia las 8:45 durante 7 días → sugiere 8:45', () => {
-  const h = historial('2026-11-27', 7, (it, k) => Agenda.aplicar(it[0], 'completada', {hora:deMin(aMin('08:40') + (k % 3)*5)}, aMin('09:00')));
+  const h = historial('2026-11-27', 7, (it, k) => Agenda.aplicar(it[0], 'completada', {hora:deMin(aMin('08:40') + (k % 3)*5)}, ordenMin('09:00')));
   const s = Aprendizaje.sugerencias(h, pl, {}, '2026-11-27').filter(x => x.plantillaId === 'a');
   igual(s.length, 1); igual(s[0].tipo, 'horario'); igual(s[0].nueva, '08:45');
 });
 prueba('Con menos de 5 registros no sugiere nada', () => {
-  const h = historial('2026-11-27', 4, it => Agenda.aplicar(it[0], 'completada', {hora:'08:45'}, aMin('09:00')));
+  const h = historial('2026-11-27', 4, it => Agenda.aplicar(it[0], 'completada', {hora:'08:45'}, ordenMin('09:00')));
   igual(Aprendizaje.sugerencias(h, pl, {}, '2026-11-27').filter(x => x.tipo === 'horario').length, 0);
 });
 prueba('Horarios dispersos (sin patrón) no generan sugerencia', () => {
   const horas = ['07:30','08:40','07:45','08:50','07:40','08:45','07:35'];
-  const h = historial('2026-11-27', 7, (it, k) => Agenda.aplicar(it[0], 'completada', {hora:horas[k-1]}, aMin('09:00')));
+  const h = historial('2026-11-27', 7, (it, k) => Agenda.aplicar(it[0], 'completada', {hora:horas[k-1]}, ordenMin('09:00')));
   igual(Aprendizaje.sugerencias(h, pl, {}, '2026-11-27').filter(x => x.plantillaId === 'a' && x.tipo === 'horario').length, 0);
 });
 prueba('Una sugerencia descartada no vuelve antes de 7 días', () => {
-  const h = historial('2026-11-27', 7, it => Agenda.aplicar(it[0], 'completada', {hora:'08:45'}, aMin('09:00')));
+  const h = historial('2026-11-27', 7, it => Agenda.aplicar(it[0], 'completada', {hora:'08:45'}, ordenMin('09:00')));
   igual(Aprendizaje.sugerencias(h, pl, {a:'2026-11-25'}, '2026-11-27').filter(x => x.plantillaId === 'a').length, 0);
   igual(Aprendizaje.sugerencias(h, pl, {a:'2026-11-19'}, '2026-11-27').filter(x => x.plantillaId === 'a').length, 1);
 });
 prueba('Actividad no lograda 5 de 7 días → propone revisarla', () => {
-  const h = historial('2026-11-27', 7, (it, k) => { if (k <= 5) Agenda.cerrarDia(it); else Agenda.aplicar(it[1], 'completada', {hora:'12:30'}, aMin('13:00')); });
+  const h = historial('2026-11-27', 7, (it, k) => { if (k <= 5) Agenda.cerrarDia(it); else Agenda.aplicar(it[1], 'completada', {hora:'12:30'}, ordenMin('13:00')); });
   const s = Aprendizaje.sugerencias(h, pl, {}, '2026-11-27').filter(x => x.plantillaId === 'b');
   igual(s.length, 1); igual(s[0].tipo, 'dificultad');
 });
@@ -150,7 +155,7 @@ prueba('Plantillas iniciales ordenadas y con todos los días', () => {
   igual(p.length, 8); igual(p[0].tipo, 'desayuno'); igual(p[p.length-1].tipo, 'descanso'); igual(p[0].dias.length, 7);
 });
 prueba('Resumen del día', () => {
-  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.aplicar(it[0], 'completada', {hora:'08:00'}, aMin('08:00')); Agenda.cerrarDia(it);
+  const it = Agenda.generar(pl, '2026-11-27', null); Agenda.aplicar(it[0], 'completada', {hora:'08:00'}, ordenMin('08:00')); Agenda.cerrarDia(it);
   const r = resumenDia(it); igual(r.hechas, 1); igual(r.sinConfirmar, 1);
 });
 
@@ -177,7 +182,7 @@ prueba('No se ofrece ayuno con embarazo, TCA, condición médica o IMC bajo', ()
   igual(Ayuno.elegible({...mujer, peso:45}).ok, false, 'imc');
 });
 prueba('El ayuno no se da por terminado sin confirmación: sigue «en curso» después de 16 h', () => {
-  const s = Ayuno.nueva(cfg16, '2026-11-27', 0); const e = Ayuno.estado(cfg16, [s], 17*HORA_MS, '2026-11-28', aMin('11:00'));
+  const s = Ayuno.nueva(cfg16, '2026-11-27', 0); const e = Ayuno.estado(cfg16, [s], 17*HORA_MS, '2026-11-28', ordenMin('11:00'));
   igual(e.modo, 'listo'); igual(s.estado, 'en_curso');
 });
 prueba('Cerrar a las 16 h = completo; a las 10 h = terminado antes', () => {
@@ -190,9 +195,9 @@ prueba('Sin cerrar en 24 h queda «sin confirmar»', () => {
   const s = Ayuno.nueva(cfg16, 'x', 0); Ayuno.vencer([s], 25*HORA_MS); igual(s.estado, 'no_confirmado');
 });
 prueba('Al cerrar la ventana pide iniciar el ayuno; antes, muestra la ventana', () => {
-  igual(Ayuno.estado(cfg16, [], 0, '2026-11-27', aMin('19:05')).modo, 'iniciar');
-  igual(Ayuno.estado(cfg16, [], 0, '2026-11-27', aMin('15:00')).modo, 'ventana');
-  igual(Ayuno.estado(cfg16, [Ayuno.omitida(cfg16, '2026-11-27')], 0, '2026-11-27', aMin('20:00')).modo, 'ventana');
+  igual(Ayuno.estado(cfg16, [], 0, '2026-11-27', ordenMin('19:05')).modo, 'iniciar');
+  igual(Ayuno.estado(cfg16, [], 0, '2026-11-27', ordenMin('15:00')).modo, 'ventana');
+  igual(Ayuno.estado(cfg16, [Ayuno.omitida(cfg16, '2026-11-27')], 0, '2026-11-27', ordenMin('20:00')).modo, 'ventana');
 });
 function sesiones(nivel, estados){ return estados.map((e, k) => ({id:'s'+k, fecha:sumarDias('2026-11-27', -(k+1)), nivel, objetivoH:14, estado:e})); }
 prueba('5 de 5 completos y sin hambre alta: propone subir de 14:10 a 16:8', () => {
@@ -244,11 +249,11 @@ prueba('A las 6:00 programa hoy: desayuno 7:30 y 8:00, almuerzo, gimnasio (viern
   igual(hoy.length, 6); igual(hoy[0].titulo, '¿Ya desayunaste?'); igual(hoy[1].at - hoy[0].at, 30*60000);
 });
 prueba('Lo ya respondido no se avisa', () => {
-  const p = plan('06:00', it => Agenda.aplicar(it[0], 'completada', {hora:'06:00'}, aMin('06:00')));
+  const p = plan('06:00', it => Agenda.aplicar(it[0], 'completada', {hora:'06:00'}, ordenMin('06:00')));
   igual(p.filter(n => n.fecha === '2026-11-27' && n.tipoAct === 'desayuno').length, 0);
 });
 prueba('Lo pasado no se programa; lo pendiente conserva su repetición futura', () => {
-  const p = plan('07:45', it => Agenda.vencer(it, aMin('07:45'))).filter(n => n.fecha === '2026-11-27' && n.tipoAct === 'desayuno');
+  const p = plan('07:45', it => Agenda.vencer(it, ordenMin('07:45'))).filter(n => n.fecha === '2026-11-27' && n.tipoAct === 'desayuno');
   igual(p.length, 1); igual(p[0].at, msDe('2026-11-27','08:00'));
 });
 prueba('Programa también los próximos días respetando sus días (sábado sin gimnasio)', () => {
@@ -271,6 +276,91 @@ prueba('Si hoy ya hubo ayuno (o se omitió), no avisa el inicio de hoy', () => {
   const p = Programador.planificar({fecha:'2026-11-27', items:[], plantillas:[], ahoraMs:msDe('2026-11-27','10:00'), prefs:prefsA, ayuno:cfg, ayunos:[Ayuno.omitida(cfg, '2026-11-27')]});
   cierto(!p.some(n => n.at === msDe('2026-11-27','19:00')), 'sin aviso hoy');
 });
+
+console.log('\nDía de VITALIA (madrugada)');
+prueba('Acostarse a las 12:30 a. m. va al final del día, no al principio', () => {
+  const it = Agenda.ordenar(Agenda.generar([{id:'z', tipo:'descanso', nombre:'Dormir', hora:'00:30'}, {id:'d', tipo:'desayuno', nombre:'Desayuno', hora:'07:00'}], '2026-11-27', null));
+  igual(it[0].tipo, 'desayuno'); igual(it[1].tipo, 'descanso');
+});
+prueba('A las 11:00 p. m. lo de las 12:30 a. m. aún no ha llegado', () => {
+  const it = Agenda.generar([{id:'z', tipo:'descanso', nombre:'Dormir', hora:'00:30'}], '2026-11-27', null);
+  Agenda.vencer(it, ordenMin('23:00')); igual(it[0].estado, 'programada');
+  Agenda.vencer(it, ordenMin('00:31')); igual(it[0].estado, 'pendiente');
+});
+prueba('El día cambia a las 4:00 a. m.: la 1:00 a. m. del sábado es aún viernes', () => {
+  igual(diaKey(new Date(2026, 10, 28, 1, 0)), '2026-11-27'); igual(diaKey(new Date(2026, 10, 28, 4, 0)), '2026-11-28');
+});
+prueba('El aviso de las 12:30 a. m. se programa para la madrugada siguiente', () => igual(msDe('2026-11-27', '00:30'), new Date(2026, 10, 28, 0, 30).getTime()));
+
+console.log('\nMetas por etapas');
+prueba('Opciones de primera meta para 75 kg: 5 %, 7 % y 10 %', () => {
+  const o = Metas.opciones(75, 65, 160); igual(o.map(x => x.peso).join(','), '71.5,70,67.5');
+});
+prueba('La meta nunca queda por debajo del peso objetivo final ni de IMC 18,5', () => {
+  igual(Metas.opciones(75, 72, 160).map(x => x.peso).join(','), '72');
+  cierto(Metas.opciones(50, 40, 160).every(x => x.peso >= 47.5), 'IMC');
+});
+prueba('Con la meta alcanzada (por tendencia) el plan pasa a mantener', () => {
+  const p = {...mujer, meta:Metas.nueva(75, 71.5, '2026-11-01')};
+  igual(Nutricion.plan({...p, pesoTendencia:72}).modo, 'bajar');
+  const r = Nutricion.plan({...p, peso:71, pesoTendencia:71.4}); igual(r.modo, 'mantener'); igual(r.metaAlcanzada, true);
+});
+prueba('Un solo pesaje bajo no cambia el plan si la tendencia no ha llegado', () => {
+  igual(Nutricion.plan({...mujer, peso:71, pesoTendencia:72.5, meta:Metas.nueva(75, 71.5, 'x')}).modo, 'bajar');
+});
+prueba('En fase de mantenimiento la meta de calorías es el gasto', () => {
+  const r = Nutricion.plan({...mujer, meta:{...Metas.nueva(75, 71.5, 'x'), estado:'mantenimiento'}});
+  igual(r.modo, 'mantener'); igual(r.mantenimiento, true);
+});
+prueba('Progreso hacia la meta', () => { cerca(Metas.progreso(Metas.nueva(75, 71, 'x'), 73), 0.5, 1e-9); igual(Metas.progreso(Metas.nueva(75, 71, 'x'), 70), 1); });
+
+console.log('\nComer');
+prueba('Todos los platos y propuestas usan alimentos de la base', () => {
+  PLATOS.concat(PROPUESTAS).forEach(p => p.comp.forEach(c => cierto(ALIMENTOS[c[0]], p.id+': '+c[0])));
+});
+prueba('Cada alimento tiene calorías coherentes con sus macros (±25 %)', () => {
+  Object.keys(ALIMENTOS).forEach(id => { const a = ALIMENTOS[id], m = a.p*4 + a.c*4 + a.gr*9;
+    if (a.k > 30 && id !== 'cerveza') cierto(Math.abs(m - a.k)/a.k <= 0.25, id+': '+a.k+' kcal vs '+Math.round(m)); });
+});
+prueba('Porciones caseras legibles', () => {
+  igual(Comer.porcion('arroz', 1.5), '1½ pocillos de arroz blanco'); igual(Comer.porcion('huevo', 2), '2 huevos'); igual(Comer.porcion('aguacate', 0.25), '¼ aguacate mediano');
+});
+prueba('Totales de un corrientazo', () => {
+  const t = Comer.totales(PLATOS.find(p => p.id === 'corrientazo').comp.map(c => ({a:c[0], n:c[1]})));
+  cierto(t.kcal > 800 && t.kcal < 1000, 'kcal '+Math.round(t.kcal));
+});
+prueba('Las propuestas se acercan a la meta de la comida (±20 %)', () => {
+  [['almuerzo', 600, 40], ['desayuno', 450, 25], ['cena', 350, 30], ['merienda', 180, 10]].forEach(([m, k, p]) => {
+    const r = Comer.sugerir({momento:m, meta:{kcal:k, proteina:p}, excluir:new Set()});
+    igual(r.opciones.length, 3, m); r.opciones.forEach(o => cierto(Math.abs(o.t.kcal - k)/k <= 0.2, m+' '+o.n+' '+Math.round(o.t.kcal)));
+  });
+});
+prueba('Respeta preferencias: vegetariano y sin lácteos', () => {
+  const excl = Comer.excluidas(['vegetariano', 'sin_lacteos']);
+  const r = Comer.sugerir({momento:'almuerzo', meta:{kcal:600, proteina:35}, excluir:excl});
+  cierto(r.opciones.length > 0, 'hay opciones');
+  r.opciones.forEach(o => o.items.forEach(x => cierto(!(ALIMENTOS[x.a].t || []).some(t => excl.has(t)), o.n+' '+x.a)));
+});
+prueba('Evita repetir lo de los últimos días', () => {
+  const a = Comer.sugerir({momento:'almuerzo', meta:{kcal:600, proteina:40}, excluir:new Set()}).opciones[0].id;
+  const b = Comer.sugerir({momento:'almuerzo', meta:{kcal:600, proteina:40}, excluir:new Set(), recientes:[a]}).opciones[0].id;
+  cierto(a !== b, a);
+});
+prueba('Si queda muy poco para el día, no propone otra comida', () => igual(Comer.sugerir({momento:'cena', meta:{kcal:90, proteina:5}, excluir:new Set()}).ligero, true));
+prueba('Método de la mano: mujer 1 y hombre 2 porciones por comida; al bajar, un puño menos', () => {
+  const m = Comer.manoDelDia({sexo:'m'}, 3, 'bajar'), h = Comer.manoDelDia({sexo:'h'}, 3, 'mantener');
+  igual(m.proteina, 3); igual(m.carbo, 2); igual(h.carbo, 6);
+});
+prueba('Registro con la mano se convierte en calorías aproximadas', () => {
+  const t = Comer.totalRegistro({modo:'mano', mano:{proteina:1, carbo:1, verdura:1, grasa:1}}); igual(Math.round(t.kcal), 345); igual(t.p, 22);
+});
+prueba('Con comidas registradas, la guía reparte lo que falta', () => {
+  const plan = Nutricion.plan(hombre), it = Agenda.generar(dia.filter(p => p.id !== 'm'), '2026-11-27', null);
+  Agenda.aplicar(it.find(i => i.tipo === 'desayuno'), 'completada', {hora:'07:30'}, ordenMin('08:00'));
+  const g = Guia.metaComida(it.find(i => i.tipo === 'almuerzo'), it, plan, {kcal:750, p:30});
+  igual(g.kcal, 550); // (1750 − 750) × 1,2 / 2,2
+});
+prueba('Búsqueda sin tildes', () => cierto(Comer.buscar('platano', new Set()).includes('maduro_cocido') && Comer.buscar('frijol', new Set()).includes('frijol')));
 
 console.log('\n'+(total - fallas)+' de '+total+' pruebas superadas'+(fallas ? ', '+fallas+' fallidas' : '')+'.\n');
 process.exitCode = fallas ? 1 : 0;

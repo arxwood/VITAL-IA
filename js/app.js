@@ -1,4 +1,4 @@
-/* VITALIA 1.2 · Aplicación (interfaz, almacenamiento y avisos). Usa js/nucleo.js. */
+/* VITALIA 1.3 · Aplicación (interfaz, almacenamiento y avisos). Usa js/nucleo.js. */
 'use strict';
 
 /* =========================================================
@@ -108,7 +108,8 @@ var Nativo = {
         self.cola.push({accion:a.actionId, extra:(a.notification && a.notification.extra) || {}}); self.procesarCola();
       });
       App.addListener('backButton', function(){
-        if (S.onboarding && S.onboarding.paso > 0) { S.onboarding.paso--; S.onboarding.error = null; render(); }
+        if (S.hoja) { S.hoja = null; render(); }
+        else if (S.onboarding && S.onboarding.paso > 0) { S.onboarding.paso--; S.onboarding.error = null; render(); }
         else if (!S.onboarding && S.tab !== 'hoy') { S.tab = 'hoy'; S.ayunoFlujo = null; render(); window.scrollTo(0,0); }
         else App.exitApp();
       });
@@ -182,16 +183,23 @@ var S = {
   onboarding:null, edicion:null, toast:null, totalEventos:0,
   confirmarBorrado:false, recienCreado:false, reloj:null, diarioAbierto:false,
   importPendiente:null, descargas:null, avisoPermiso:null,
-  ayuno:{activo:false}, ayunos:[], ayunoFlujo:null, ayunoAccion:null, ayunoSnooze:0, confirmarPausa:false
+  ayuno:{activo:false}, ayunos:[], ayunoFlujo:null, ayunoAccion:null, ayunoSnooze:0, confirmarPausa:false,
+  comidas:[], recientesProp:[], hoja:null, ultimaPropuesta:{}, metaEditar:false, metaNueva:false
 };
-function msHoy(hhmm){ var d = new Date(), p = hhmm.split(':'); d.setHours(+p[0], +p[1], 0, 0); return d.getTime(); }
+function msHoy(hhmm){ return msDe(S.dia ? S.dia.fecha : diaKey(), hhmm); }
 function estadoAyuno(){
-  var e = Ayuno.estado(S.ayuno, S.ayunos, Date.now(), hoyKey(), ahoraMin());
+  var e = Ayuno.estado(S.ayuno, S.ayunos, Date.now(), diaKey(), ahoraDia());
   e.pospuesto = e.modo === 'listo' && Date.now() < S.ayunoSnooze;
   return e;
 }
 async function guardarAyunos(){ S.ayunos = S.ayunos.slice(-90); await Store.set('ayunos', S.ayunos); }
-function planActual(){ return S.perfil ? Nutricion.plan(S.perfil) : null; }
+function tendenciaActual(){ var t = Tendencia.calcular(S.pesos); return t.length ? t[t.length-1].tendencia : (S.perfil ? S.perfil.peso : null); }
+function planActual(){ return S.perfil ? Nutricion.plan(Object.assign({}, S.perfil, {pesoTendencia:tendenciaActual()})) : null; }
+/* Con antecedente de trastorno de la conducta alimentaria no se muestran números de comida. */
+function puedeContar(){ return !(S.perfil && S.perfil.seguridad && S.perfil.seguridad.tca); }
+function conMetas(){ var pl = planActual(); return puedeContar() && pl && pl.modo !== 'supervisado'; }
+function modoComida(){ return (S.perfil && S.perfil.modoComida) || 'calorias'; }
+function consumidoHoy(){ return Comer.delDia(S.comidas); }
 var $ = function(s){ return document.querySelector(s); };
 var esc = function(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); };
 
@@ -212,7 +220,7 @@ async function guardarDia(){ await Store.set('dia:'+S.dia.fecha, S.dia.items); }
    CICLO DEL DÍA
    ========================================================= */
 async function prepararDia(){
-  var hoy = hoyKey();
+  var hoy = diaKey();
   var ultimo = await Store.get('ultimoDia');
   if (ultimo && ultimo !== hoy) {
     var previa = await Store.get('dia:'+ultimo);
@@ -224,7 +232,7 @@ async function prepararDia(){
   }
   var items = await Store.get('dia:'+hoy);
   if (!items) {
-    var desde = (S.perfil.creado === hoy) ? ahoraMin() - 30 : null;
+    var desde = (S.perfil.creado === hoy) ? ahoraDia() - 30 : null;
     items = Agenda.generar(S.plantillas, hoy, desde);
     await Store.set('dia:'+hoy, items);
   }
@@ -238,6 +246,9 @@ async function prepararDia(){
     if (d <= 14) { var di = await Store.get('diario:'+f); if (di) S.diarios.push({fecha:f, d:di}); }
   }
   S.diario = await Store.get('diario:'+hoy) || {};
+  S.comidas = await Store.get('comidas:'+hoy) || [];
+  S.recientesProp = [];
+  for (var r = 1; r <= 3; r++) { var cs = await Store.get('comidas:'+sumarDias(hoy, -r)) || []; cs.forEach(function(c){ if (c.origen) S.recientesProp.push(c.origen); }); }
   calcularSugerencias();
   await tick(false);
 }
@@ -256,8 +267,8 @@ function calcularSugerencias(){
 
 async function tick(renderizar){
   if (!S.dia || S.onboarding) return;
-  if (S.dia.fecha !== hoyKey()) { await prepararDia(); render(); return; }
-  var ahora = ahoraMin(), cambio = false;
+  if (S.dia.fecha !== diaKey()) { await prepararDia(); render(); return; }
+  var ahora = ahoraDia(), cambio = false;
   var c = Agenda.vencer(S.dia.items, ahora);
   for (var k = 0; k < c.length; k++) { await registrar(c[k].i, c[k].de, 'pendiente', 'sistema'); cambio = true; }
   var avisosHoy = S.dia.items.reduce(function(s, i){ return s + (i.avisos || 0); }, 0);
@@ -351,7 +362,7 @@ async function accion(id, a, opciones){
   var i = S.dia.items.find(function(x){ return x.id === id; });
   if (!i) return;
   var antes = Object.assign({}, i); var de = i.estado;
-  if (!Agenda.aplicar(i, a, opciones, ahoraMin())) return;
+  if (!Agenda.aplicar(i, a, opciones, ahoraDia())) return;
   await registrar(i, de, a, 'usuario');
   await guardarDia();
   S.abierto = null; S.posponerDe = null; S.horaDe = null;
@@ -365,8 +376,11 @@ async function accion(id, a, opciones){
     } else antesAy = null;
   }
   mostrarToast(mensajeTras(i, a)+extra, antes, antesAy);
+  if (a === 'completada' && COMIDAS.indexOf(i.tipo) !== -1 && puedeContar() && S.perfil.preguntarComida !== false && !opciones_sinHoja(opciones)
+      && !S.comidas.some(function(c){ return c.instId === i.id; })) abrirHoja({modo:'menu', instId:i.id, momento:i.tipo});
   render();
 }
+function opciones_sinHoja(o){ return !!(o && o.sinHoja); }
 function mensajeTras(i, a){
   if (a === 'completada') return frase('Anotado: '+minuscula(i.nombre)+' a las '+fmtHora(i.horaReal));
   if (a === 'pospuesta') return frase('Te vuelvo a preguntar a las '+fmtHora(i.horaActual));
@@ -433,6 +447,7 @@ function accionesHTML(i, ctx){
     '<div class="btn-row"><button class="btn btn-sec" data-a="hacer" data-id="'+i.id+'" data-e="en_curso">'+esc(t.curso)+'</button>'+
     '<button class="btn btn-sec" data-a="posponer-abrir" data-id="'+i.id+'">Posponer</button></div>'+
     '<div class="links"><button class="btn-text" data-a="hora-abrir" data-id="'+i.id+'">Lo hice a otra hora</button>'+
+    (COMIDAS.indexOf(i.tipo) !== -1 ? '<button class="btn-text" data-a="sugerir" data-m="'+i.tipo+'">¿Qué como?</button>' : '')+
     '<button class="btn-text" data-a="hacer" data-id="'+i.id+'" data-e="no_realizada">'+esc(t.no)+'</button></div></div>';
 }
 function heroHTML(){
@@ -469,7 +484,8 @@ function heroHTML(){
 }
 function guiaHTML(i){
   var rompe = !!Ayuno.enCurso(S.ayunos);
-  var t = Guia.instruccion(i, S.dia.items, planActual(), rompe);
+  var t = Guia.instruccion(i, S.dia.items, conMetas() ? planActual() : null, rompe, conMetas() ? consumidoHoy() : null);
+  if (!conMetas()) t = Guia.consejo(i, rompe);
   return t ? '<p class="guia">'+esc(t)+'</p>' : '';
 }
 function ayunoEnHero(){
@@ -479,8 +495,8 @@ function ayunoEnHero(){
 }
 function ultimaComidaHoy(){
   var h = null;
-  S.dia.items.forEach(function(i){ if (COMIDAS.indexOf(i.tipo) !== -1 && i.estado === 'completada' && i.horaReal && (!h || aMin(i.horaReal) > aMin(h))) h = i.horaReal; });
-  return h && ahoraMin() - aMin(h) <= 240 && aMin(h) <= ahoraMin() ? h : null;
+  S.dia.items.forEach(function(i){ if (COMIDAS.indexOf(i.tipo) !== -1 && i.estado === 'completada' && i.horaReal && (!h || ordenMin(i.horaReal) > ordenMin(h))) h = i.horaReal; });
+  return h && ahoraDia() - ordenMin(h) <= 240 && ordenMin(h) <= ahoraDia() ? h : null;
 }
 function ayunoCuerpo(e){
   var niv = S.ayuno.nivel, A = S.ayunoAccion, out = '';
@@ -500,7 +516,7 @@ function ayunoCuerpo(e){
         '<div class="links"><button class="btn-text" data-a="ayuno-omitir">Hoy no hago ayuno</button></div></div>');
   } else if (e.modo === 'en_curso' || e.modo === 'listo') {
     var se = e.sesion, p = e.prog, listo = e.modo === 'listo';
-    var ayer = hoyKey(new Date(se.inicio)) !== hoyKey() ? ' de ayer' : '';
+    var ayer = diaKey(new Date(se.inicio)) !== diaKey() ? ' de ayer' : '';
     out = '<p class="meta">Ayuno '+se.nivel+', desde las '+fmtHora(hhmmDeMs(se.inicio))+ayer+'</p>'+
       '<h2 class="q">'+(listo ? 'Tu ventana está abierta.' : 'Llevas '+fmtDur(p.transcurrido)+'.')+'</h2>'+
       '<div class="barra-ayuno" role="progressbar" aria-label="Avance del ayuno" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+Math.round(p.pct*100)+'"><i style="width:'+(p.pct*100).toFixed(1)+'%"></i></div>'+
@@ -670,6 +686,8 @@ function progresoHTML(){
   return '<h1 class="titulo">Tu progreso</h1>'+
     '<section class="bloque" style="margin-top:12px"><h3>Peso</h3>'+
     (ult ? '<p class="cifra">'+fmtNum(ult.tendencia,1)+' kg</p><p class="ayuda">Tendencia actual. '+txtCambio+'</p>' : '<p class="ayuda">Registra tu peso para empezar a ver tu tendencia.</p>')+
+    (S.perfil.meta && S.perfil.meta.estado === 'activa' ? '<p class="ayuda" style="margin-top:10px">Meta actual: '+fmtNum(S.perfil.meta.peso,1)+' kg. Llevas '+Math.round(Metas.progreso(S.perfil.meta, ult ? ult.tendencia : S.perfil.peso)*100)+' % del camino.</p>'+
+      '<div class="barra"><i style="width:'+(Metas.progreso(S.perfil.meta, ult ? ult.tendencia : S.perfil.peso)*100).toFixed(0)+'%"></i></div>' : '')+
     graficaPeso(serie)+
     '<div class="campo" style="margin-top:16px"><label for="nuevo-peso">Peso de hoy (kg)</label>'+
     '<input id="nuevo-peso" inputmode="decimal" autocomplete="off" placeholder="'+fmtNum(S.perfil.peso,1)+'"></div>'+
@@ -691,7 +709,7 @@ function progresoHTML(){
    VISTAS: PLAN, AGENDA, PERFIL
    ========================================================= */
 function planHTML(){
-  var p = S.perfil, r = Nutricion.plan(p);
+  var p = S.perfil, r = planActual();
   var out = '<h1 class="titulo">Tu plan de energía</h1>';
   if (S.recienCreado) out += '<p class="intro">Listo. Estos son tus números de partida; tu agenda del día ya está armada.</p>';
   r.avisos.forEach(function(a){ out += '<p class="aviso">'+esc(a)+'</p>'; });
@@ -702,7 +720,7 @@ function planHTML(){
   } else {
     var sub = r.modo === 'bajar' && r.deficit > 0
       ? 'Unas '+fmtNum(Math.round(r.deficit))+' kcal menos que tu gasto estimado de '+fmtNum(getR)+' kcal. Un ritmo moderado, pensado para sostenerse.'
-      : 'Igual a tu gasto estimado: la idea es mantener tu peso.';
+      : (r.mantenimiento ? 'Igual a tu gasto estimado: estás en tu fase de mantenimiento.' : 'Igual a tu gasto estimado: la idea es mantener tu peso.');
     out += '<div class="meta-kcal"><span class="num">'+fmtNum(r.objetivo)+'</span><span class="u">kcal al día</span></div><p>'+sub+'</p>';
     var kcal = [r.proteina*4, r.grasa*9, r.carbos*4], tot = kcal[0]+kcal[1]+kcal[2] || 1;
     var filas = [['Proteína', r.proteina, kcal[0]], ['Grasas', r.grasa, kcal[1]], ['Carbohidratos', r.carbos, kcal[2]]];
@@ -724,6 +742,7 @@ function planHTML(){
   }
   out += '</ol><p class="nota">Tu IMC actual es '+fmtNum(r.imc,1)+'.</p></details>'+
     '<p class="nota">Son estimaciones orientativas y no reemplazan una evaluación médica o nutricional. El plan usa tu último peso registrado; los cambios de un solo día no lo vuelven a calcular de forma brusca porque la meta solo se mueve unas pocas kilocalorías por kilo.</p>';
+  out += metaPlanHTML() + comidaPlanHTML();
   out += '<section class="bloque"><h3>Ayuno intermitente</h3>';
   if (S.ayuno.activo) {
     var va = Ayuno.ventana(S.ayuno);
@@ -798,15 +817,15 @@ function finSugerido(){
 async function activarAyuno(){
   var f = S.ayunoFlujo, previo = S.ayuno;
   var respaldo = (previo.activo && previo.respaldoPlantillas) ? previo.respaldoPlantillas : JSON.parse(JSON.stringify(S.plantillas));
-  var cfg = {activo:true, nivel:f.nivel, fin:f.fin, desde:(previo.activo && previo.desde) || hoyKey(), respaldoPlantillas:respaldo, avisoInicio:previo.avisoInicio || null};
+  var cfg = {activo:true, nivel:f.nivel, fin:f.fin, desde:(previo.activo && previo.desde) || diaKey(), respaldoPlantillas:respaldo, avisoInicio:previo.avisoInicio || null};
   var r = Ayuno.ajustarComidas(respaldo, cfg);
   // Conserva las actividades que no son comidas y que se agregaron después de activar el ayuno
   var idsResp = new Set(respaldo.map(function(p){ return p.id; }));
   var extras = S.plantillas.filter(function(p){ return !idsResp.has(p.id); });
-  S.plantillas = r.plantillas.concat(extras).sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+  S.plantillas = r.plantillas.concat(extras).sort(function(a,b){ return ordenMin(a.hora) - ordenMin(b.hora); });
   await Store.set('plantillas', S.plantillas);
   S.ayuno = cfg; await Store.set('ayuno', S.ayuno);
-  S.dia.items = Agenda.sincronizar(S.dia.items, S.plantillas, S.dia.fecha, ahoraMin() - 30);
+  S.dia.items = Agenda.sincronizar(S.dia.items, S.plantillas, S.dia.fecha, ahoraDia() - 30);
   await guardarDia(); calcularSugerencias();
   S.ayunoFlujo = null; S.tab = 'hoy';
   mostrarToast(frase((previo.activo ? 'Ayuno actualizado' : 'Ayuno activado')+'. Comes de '+fmtHora(r.ventana.inicio)+' a '+fmtHora(r.ventana.fin)));
@@ -819,9 +838,9 @@ async function pausarAyuno(){
     var idsResp = new Set(S.ayuno.respaldoPlantillas.map(function(p){ return p.id; }));
     var idsAntes = new Set(S.plantillas.map(function(p){ return p.id; }));
     var extras = S.plantillas.filter(function(p){ return !idsResp.has(p.id) && COMIDAS.indexOf(p.tipo) === -1; });
-    S.plantillas = S.ayuno.respaldoPlantillas.concat(extras).sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+    S.plantillas = S.ayuno.respaldoPlantillas.concat(extras).sort(function(a,b){ return ordenMin(a.hora) - ordenMin(b.hora); });
     await Store.set('plantillas', S.plantillas);
-    S.dia.items = Agenda.sincronizar(S.dia.items, S.plantillas, S.dia.fecha, ahoraMin() - 30);
+    S.dia.items = Agenda.sincronizar(S.dia.items, S.plantillas, S.dia.fecha, ahoraDia() - 30);
     await guardarDia();
   }
   S.ayuno = {activo:false}; await Store.set('ayuno', S.ayuno);
@@ -830,7 +849,7 @@ async function pausarAyuno(){
 }
 function agendaHTML(){
   var opts = function(sel){ return Object.keys(TIPOS).map(function(k){ return '<option value="'+k+'"'+(k === sel ? ' selected' : '')+'>'+TIPOS[k].n+'</option>'; }).join(''); };
-  var filas = S.edicion.slice().sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+  var filas = S.edicion.slice().sort(function(a,b){ return ordenMin(a.hora) - ordenMin(b.hora); });
   var orden = [1,2,3,4,5,6,0];
   return '<h1 class="titulo">Tu agenda</h1><p class="intro">Los cambios se aplican desde hoy a lo que todavía no ha llegado a su hora.</p>'+
     filas.map(function(pl){
@@ -885,6 +904,231 @@ function perfilHTML(){
     (S.confirmarBorrado ? 'Toca otra vez para borrar todo' : 'Borrar todos mis datos')+'</button></section>'+
     '<p class="version">VITALIA '+VERSION+(Nativo.activo ? ' para Android' : '')+'</p>';
 }
+
+/* =========================================================
+   1.3 · COMER: tarjeta del día, hoja de registro y «¿Qué como ahora?»
+   ========================================================= */
+var NOMBRE_MOMENTO = {desayuno:'desayuno', almuerzo:'almuerzo', cena:'cena', merienda:'merienda'};
+function esteMomento(m){ return (m === 'cena' || m === 'merienda' ? 'esta ' : 'este ')+NOMBRE_MOMENTO[m]; }
+function enElMomento(m){ return (m === 'cena' || m === 'merienda' ? 'en la ' : 'en el ')+NOMBRE_MOMENTO[m]; }
+function momentoActual(){
+  var it = Agenda.ordenar(S.dia.items).filter(function(i){ return COMIDAS.indexOf(i.tipo) !== -1; });
+  var activa = it.filter(function(i){ return i.estado === 'en_curso' || i.estado === 'pendiente'; }).pop();
+  if (activa) return activa.tipo;
+  var m = ahoraDia() + CORTE_DIA;
+  return m < 630 ? 'desayuno' : m < 900 ? 'almuerzo' : m < 1080 ? 'merienda' : 'cena';
+}
+function itemDeMomento(momento){
+  var it = Agenda.ordenar(S.dia.items).filter(function(i){ return i.tipo === momento; });
+  return it.find(function(i){ return i.estado === 'en_curso' || i.estado === 'pendiente'; }) ||
+         it.find(function(i){ return i.estado === 'programada' || i.estado === 'pospuesta'; }) ||
+         it.find(function(i){ return i.estado === 'completada' && !S.comidas.some(function(c){ return c.instId === i.id; }); }) || null;
+}
+/* Meta de una comida: lo que falta del día repartido entre las comidas que quedan. */
+function metaMomento(momento){
+  var pl = planActual(); if (!pl) return null;
+  var base = pl.modo === 'supervisado' ? Object.assign({}, pl, {modo:'mantener'}) : pl;
+  var item = itemDeMomento(momento) || {tipo:momento, estado:'programada'};
+  var items = S.dia.items.indexOf(item) === -1 ? S.dia.items.concat([item]) : S.dia.items;
+  var m = Guia.metaComida(item, items, base, consumidoHoy());
+  if (!m) return null;
+  if (m.kcal === 0 && consumidoHoy().kcal === 0) m = {kcal:Math.round(base.objetivo*Guia.PESOS[momento]/3.7/10)*10, proteina:Math.round(base.proteina*Guia.PESOS[momento]/3.7/5)*5};
+  return m;
+}
+function textoMano(m){
+  var r = function(x){ return fraccion(Math.round(x*2)/2); };
+  return r(m.proteina)+' de proteína (palmas), '+r(m.carbo)+' de carbohidratos (puños), '+r(m.verdura)+' de verduras (manos) y '+r(m.grasa)+' de grasa (pulgares)';
+}
+function comidaHTML(){
+  if (!S.perfil) return '';
+  var out = '<section class="comida-card" aria-label="Comida de hoy"><h2 class="sec">Comida de hoy</h2>';
+  var t = consumidoHoy(), pl = planActual();
+  if (conMetas() && modoComida() === 'calorias') {
+    var pctK = Math.min(1, t.kcal/pl.objetivo), pctP = Math.min(1, t.p/pl.proteina);
+    out += '<div class="medidor"><div class="fila-m"><span>Calorías</span><b>'+fmtNum(Math.round(t.kcal/10)*10)+' de '+fmtNum(pl.objetivo)+'</b></div><div class="barra"><i style="width:'+(pctK*100).toFixed(0)+'%"></i></div></div>'+
+           '<div class="medidor"><div class="fila-m"><span>Proteína</span><b>'+Math.round(t.p)+' de '+pl.proteina+' g</b></div><div class="barra"><i style="width:'+(pctP*100).toFixed(0)+'%"></i></div></div>';
+    if (!S.comidas.length) out += '<p class="ayuda">Anota lo que comes y te diré cuánto te falta para cada comida.</p>';
+  } else if (conMetas() && modoComida() === 'mano') {
+    var nComidas = Math.max(1, S.dia.items.filter(function(i){ return ['desayuno','almuerzo','cena'].indexOf(i.tipo) !== -1; }).length);
+    var obj = Comer.manoDelDia(S.perfil, nComidas, pl.modo), lleva = {proteina:0, carbo:0, verdura:0, grasa:0};
+    S.comidas.forEach(function(c){ var m = c.modo === 'mano' ? c.mano : Comer.aMano(Comer.totales(c.items)); Object.keys(lleva).forEach(function(k){ lleva[k] += m[k]; }); });
+    var et = {proteina:['Proteína','palmas'], carbo:['Carbohidratos','puños'], verdura:['Verduras','manos'], grasa:['Grasas','pulgares']};
+    out += '<div class="manos">'+Object.keys(et).map(function(k){
+      return '<div class="mano-chip"><span>'+et[k][0]+'</span><b>'+fraccion(Math.round(lleva[k]*2)/2)+' de '+fraccion(obj[k])+'</b><small>'+et[k][1]+'</small></div>';
+    }).join('')+'</div>';
+  } else {
+    out += '<p class="ayuda">Arma tus platos así: la mitad verduras, un cuarto proteína y un cuarto de arroz, papa, yuca, plátano o arepa.</p>';
+  }
+  out += '<div class="pie" style="margin-top:14px"><button class="btn btn-primary solo" data-a="sugerir">¿Qué como ahora?</button></div>';
+  if (puedeContar()) {
+    if (S.comidas.length) out += '<ul class="registros">'+S.comidas.map(function(c){
+      var tt = Comer.totalRegistro(c);
+      return '<li><span><b>'+esc(c.nombre)+'</b><small>'+esc(NOMBRE_MOMENTO[c.momento] || '')+(conMetas() ? ', unas '+fmtNum(Math.round(tt.kcal/10)*10)+' kcal' : '')+'</small></span>'+
+        '<button class="btn-text" data-a="comida-quitar" data-id="'+c.id+'">Quitar</button></li>'; }).join('')+'</ul>';
+    out += '<div class="links"><button class="btn-text" data-a="anotar">Anotar algo que comí</button></div>';
+  }
+  return out+'</section>';
+}
+
+/* ---------- Hoja inferior ---------- */
+function abrirHoja(h){ S.hoja = Object.assign({modo:'menu', momento:momentoActual(), items:[], mano:{proteina:0, carbo:0, verdura:0, grasa:0}, busca:''}, h); }
+function renderHoja(){
+  var z = $('#hoja-zona'); if (!z) return;
+  document.body.classList.toggle('con-hoja', !!S.hoja);
+  if (!S.hoja) { z.innerHTML = ''; return; }
+  z.innerHTML = '<div class="hoja-fondo" data-a="hoja-cerrar"></div><section class="hoja" role="dialog" aria-modal="true" aria-labelledby="hoja-titulo"><div class="hoja-asa" aria-hidden="true"></div>'+hojaHTML()+'</section>';
+}
+function chipsMomento(){
+  return '<div class="segmentos" role="group" aria-label="Comida">'+COMIDAS.map(function(m){
+    return '<button data-a="hoja-momento" data-m="'+m+'" aria-pressed="'+(S.hoja.momento === m)+'">'+NOMBRE_MOMENTO[m].charAt(0).toUpperCase()+NOMBRE_MOMENTO[m].slice(1)+'</button>'; }).join('')+'</div>';
+}
+function lineaTotales(items){
+  if (!conMetas()) return '';
+  var t = Comer.totales(items);
+  if (modoComida() === 'mano') return '<p class="ayuda">Equivale a unas '+textoMano(Comer.aMano(t))+'.</p>';
+  return '<p class="total-plato">Unas <b>'+fmtNum(Math.round(t.kcal/10)*10)+' kcal</b> y <b>'+Math.round(t.p)+' g</b> de proteína</p>';
+}
+function pasoDe(id){ return ALIMENTOS[id] && ALIMENTOS[id].k >= 240 ? 0.25 : 0.5; }
+function hojaHTML(){
+  var h = S.hoja, mom = NOMBRE_MOMENTO[h.momento], excl = Comer.excluidas(S.perfil.excluir);
+  var cerrar = '<button class="btn-text hoja-x" data-a="hoja-cerrar">Cerrar</button>';
+  if (h.modo === 'menu') {
+    var prop = S.ultimaPropuesta[h.momento];
+    return '<h2 class="hoja-t" id="hoja-titulo">¿Qué comiste'+(h.instId ? ' '+enElMomento(h.momento) : '')+'?</h2>'+(h.instId ? '' : chipsMomento())+
+      '<div class="opciones-hoja">'+
+      (prop ? '<button class="opcion-grande destacada" data-a="registrar-propuesta"><b>Lo que te sugerí</b><span>'+esc(prop.n)+'</span></button>' : '')+
+      '<button class="opcion-grande" data-a="hoja-modo" data-modo="platos"><b>Un plato típico</b><span>Corrientazo, pericos, ajiaco… y ajustas lo que trajo</span></button>'+
+      '<button class="opcion-grande" data-a="hoja-modo" data-modo="armar"><b>Armar mi plato</b><span>Busca cada alimento y elige la porción</span></button>'+
+      '<button class="opcion-grande" data-a="hoja-modo" data-modo="mano"><b>Con mis manos</b><span>Palmas de proteína, puños de carbohidrato, manos de verdura</span></button>'+
+      '</div><div class="links"><button class="btn-text" data-a="hoja-cerrar">Ahora no</button></div>';
+  }
+  if (h.modo === 'platos') {
+    var lista = PLATOS.filter(function(p){ return p.m.indexOf(h.momento) !== -1; }).concat(PLATOS.filter(function(p){ return p.m.indexOf(h.momento) === -1; }));
+    return '<h2 class="hoja-t" id="hoja-titulo">Plato típico</h2>'+cerrar+'<ul class="lista-hoja">'+lista.map(function(p){
+      var t = Comer.totales(p.comp.map(function(c){ return {a:c[0], n:c[1]}; }));
+      return '<li><button data-a="hoja-plato" data-id="'+p.id+'"><b>'+esc(p.n)+'</b>'+(conMetas() && modoComida() === 'calorias' ? '<span>unas '+fmtNum(Math.round(t.kcal/10)*10)+' kcal</span>' : '')+'</button></li>'; }).join('')+'</ul>'+
+      '<div class="links"><button class="btn-text" data-a="hoja-modo" data-modo="menu">Atrás</button></div>';
+  }
+  if (h.modo === 'armar') {
+    return '<h2 class="hoja-t" id="hoja-titulo">'+esc(h.nombre || 'Mi plato')+'</h2>'+cerrar+
+      (h.items.length ? '<ul class="lista-plato">'+h.items.map(function(x, k){
+        return '<li><span>'+esc(Comer.porcion(x.a, x.n))+'</span><div class="paso-n">'+
+          '<button data-a="hoja-n" data-i="'+k+'" data-d="-1" aria-label="Menos">−</button><button data-a="hoja-n" data-i="'+k+'" data-d="1" aria-label="Más">+</button></div></li>'; }).join('')+'</ul>'+lineaTotales(h.items)
+        : '<p class="ayuda">Busca y toca cada alimento que comiste.</p>')+
+      '<div class="campo" style="margin-top:12px"><label for="hoja-buscar">Agregar alimento</label><input id="hoja-buscar" data-hoja-buscar type="search" autocomplete="off" placeholder="Ej.: arroz, huevo, plátano" value="'+esc(h.busca)+'"></div>'+
+      '<ul class="lista-hoja resultados" id="hoja-resultados">'+resultadosHTML(h.busca, excl)+'</ul>'+
+      '<div class="pie"><button class="btn btn-ghost" data-a="hoja-modo" data-modo="'+(h.origen ? 'platos' : 'menu')+'">Atrás</button><button class="btn btn-primary" data-a="hoja-guardar"'+(h.items.length ? '' : ' disabled')+'>Guardar</button></div>';
+  }
+  if (h.modo === 'mano') {
+    var et = {proteina:['Proteína','palmas','Carne, pollo, pescado, huevo, queso, fríjol'], carbo:['Carbohidratos','puños','Arroz, papa, yuca, plátano, arepa, pan, fruta'], verdura:['Verduras','manos abiertas','Ensalada, verduras cocidas, sopa de verduras'], grasa:['Grasas','pulgares','Aceite, aguacate, mantequilla, maní, fritos']};
+    return '<h2 class="hoja-t" id="hoja-titulo">Con mis manos</h2>'+cerrar+'<p class="ayuda">Cuenta tus porciones con tu propia mano: es una medida que siempre llevas contigo.</p>'+
+      Object.keys(et).map(function(k){
+        return '<div class="mano-fila"><div><b>'+et[k][0]+'</b><small>'+et[k][2]+'</small></div><div class="paso-n">'+
+          '<button data-a="hoja-mano" data-k="'+k+'" data-d="-0.5" aria-label="Menos">−</button><output>'+fraccion(h.mano[k])+' <small>'+et[k][1]+'</small></output>'+
+          '<button data-a="hoja-mano" data-k="'+k+'" data-d="0.5" aria-label="Más">+</button></div></div>'; }).join('')+
+      '<div class="pie"><button class="btn btn-ghost" data-a="hoja-modo" data-modo="menu">Atrás</button><button class="btn btn-primary" data-a="hoja-guardar-mano">Guardar</button></div>';
+  }
+  if (h.modo === 'sugerir') {
+    var meta = metaMomento(h.momento);
+    var r = Comer.sugerir({momento:h.momento, meta:meta ? {kcal:meta.kcal, proteina:meta.proteina} : {kcal:500, proteina:30}, excluir:excl, recientes:S.recientesProp});
+    var out = '<h2 class="hoja-t" id="hoja-titulo">¿Qué como ahora?</h2>'+cerrar+chipsMomento();
+    if (r.ligero) return out+'<p style="margin-top:16px">Ya cubriste casi toda tu meta de hoy. Si tienes hambre, prefiere verduras, una fruta o una bebida caliente sin azúcar. Escuchar el hambre también es parte del plan.</p>';
+    if (conMetas() && meta) out += '<p class="ayuda" style="margin-top:12px">'+(modoComida() === 'mano'
+      ? 'Para '+esteMomento(h.momento)+': unas '+textoMano(Comer.manoPorComida(S.perfil.sexo))+'.'
+      : frase('Para '+esteMomento(h.momento)+' te quedan unas '+fmtNum(meta.kcal)+' kcal y '+meta.proteina+' g de proteína'))+'</p>';
+    S.hoja.opciones = r.opciones;
+    return out+'<div class="propuestas">'+r.opciones.map(function(o, k){
+      return '<article class="propuesta"><h3>'+esc(o.n)+(o.costo === 'bajo' ? ' <span class="etiqueta">Económico</span>' : '')+'</h3><ul>'+
+        o.items.map(function(x){ return '<li>'+esc(Comer.porcion(x.a, x.n))+'</li>'; }).join('')+'</ul>'+
+        (conMetas() && modoComida() === 'calorias' ? '<p class="ayuda">Unas '+fmtNum(Math.round(o.t.kcal/10)*10)+' kcal y '+Math.round(o.t.p)+' g de proteína.</p>' : '')+
+        '<div class="btn-row"><button class="btn btn-ghost" data-a="prop-elegir" data-k="'+k+'">Voy a comer esto</button>'+
+        (puedeContar() ? '<button class="btn btn-primary" data-a="prop-comida" data-k="'+k+'">Ya me lo comí</button>' : '')+'</div></article>'; }).join('')+'</div>';
+  }
+  return '';
+}
+function resultadosHTML(q, excl){
+  return Comer.buscar(q, excl).slice(0, q ? 30 : 12).map(function(id){
+    var a = ALIMENTOS[id];
+    return '<li><button data-a="hoja-add" data-id="'+id+'"><b>'+esc(a.n.charAt(0).toUpperCase()+a.n.slice(1))+'</b><span>'+esc(fraccion(1)+' '+a.u)+(conMetas() && modoComida() === 'calorias' ? ', '+a.k+' kcal' : '')+'</span></button></li>';
+  }).join('') || '<li class="ayuda">No encontré ese alimento. Prueba con otro nombre o elige el más parecido.</li>';
+}
+async function guardarComidas(){ await Store.set('comidas:'+S.dia.fecha, S.comidas); }
+async function registrarComida(r){
+  var it = r.instId ? S.dia.items.find(function(i){ return i.id === r.instId; }) : itemDeMomento(r.momento);
+  var reg = Object.assign({id:uid(), hora:(it && it.horaReal) || desdeOrden(ahoraDia()), instId:it ? it.id : null}, r);
+  if (it && !r.instId && it.estado !== 'completada') reg.instId = it.id;
+  S.comidas.push(reg); await guardarComidas();
+  var t = Comer.totalRegistro(reg);
+  mostrarToast(frase('Anotado: '+minuscula(reg.nombre)+(conMetas() ? ', unas '+fmtNum(Math.round(t.kcal/10)*10)+' kcal' : '')));
+  return reg;
+}
+
+/* ---------- Metas por etapas ---------- */
+function aplicaMeta(d){
+  var pe = num(d.peso), ob = num(d.pesoObjetivo), est = num(d.estatura), s = d.seguridad || {};
+  return ob < pe && !(s.embarazo || s.lactancia || s.tca || s.medica) && Nutricion.imc(pe, est) >= 18.5 && Metas.opciones(pe, ob, est).length > 0;
+}
+function metaTarjetaHTML(){
+  var p = S.perfil, m = p && p.meta; if (!m) return '';
+  var pl = planActual(), hoy = S.dia.fecha;
+  var card = function(sub, txt, botones){ return '<section class="sugerencia celebra" aria-label="Tu meta"><p class="sub">'+sub+'</p><p>'+txt+'</p><div class="acciones">'+botones+'</div></section>'; };
+  if (m.estado === 'activa' && pl.metaAlcanzada) {
+    var esFinal = m.peso <= p.pesoObjetivo + 0.01;
+    return card(esFinal ? 'Llegaste a tu meta' : 'Primera meta lograda',
+      (esFinal ? '¡Llegaste a '+fmtNum(m.peso,1)+' kg, tu meta final! Ahora lo importante es mantenerlo: VITALIA ajusta tu plan para eso.'
+               : '¡Tu tendencia llegó a '+fmtNum(m.peso,1)+' kg! Te recomiendo mantener este peso 4 semanas antes de seguir: ayuda a que el cambio se sostenga y a que el hambre no se dispare.'),
+      esFinal ? '<button class="btn btn-main" data-a="meta-final">Mantener mi peso</button>'
+              : '<button class="btn btn-main" data-a="meta-mantener">Mantener 4 semanas</button><div class="links"><button class="btn-text" data-a="meta-siguiente">Seguir con la siguiente meta</button></div>');
+  }
+  if (m.estado === 'mantenimiento' && m.mantenerHasta && hoy >= m.mantenerHasta) {
+    var sig = Metas.opciones(tendenciaActual(), p.pesoObjetivo, p.estatura)[0];
+    if (sig) return card('Fase de mantenimiento terminada', frase('Mantuviste tu peso 4 semanas. ¿Seguimos con la siguiente meta: '+fmtNum(sig.peso,1)+' kg?'),
+      '<button class="btn btn-main" data-a="meta-siguiente">Sí, siguiente meta</button><div class="links"><button class="btn-text" data-a="meta-mantener">Mantener 4 semanas más</button></div>');
+  }
+  if (S.metaNueva && !S.descartadas.metaInfo) {
+    return card('Nuevo: metas por etapas', frase('Tu primera meta ahora es '+fmtNum(m.peso,1)+' kg, un '+fmtNum(Math.round((1 - m.peso/m.inicio)*1000)/10,1)+' % de tu peso. Bajar entre 5 y 10 % ya mejora la salud y es más alcanzable; al lograrla fijamos la siguiente'),
+      '<button class="btn btn-main" data-a="meta-info-ok">Entendido</button><div class="links"><button class="btn-text" data-a="tab" data-tab="plan">Cambiar mi meta</button></div>');
+  }
+  return '';
+}
+function metaPlanHTML(){
+  var p = S.perfil, m = p.meta;
+  var out = '<section class="bloque"><h3>Tu meta de peso</h3>';
+  if (!m) {
+    if (aplicaMeta({peso:p.peso, pesoObjetivo:p.pesoObjetivo, estatura:p.estatura, seguridad:p.seguridad}))
+      out += '<p class="ayuda" style="margin-bottom:12px">Fija una primera meta intermedia: es más alcanzable y ya trae beneficios.</p><button class="btn btn-ghost btn-wide" data-a="meta-editar">Fijar mi primera meta</button>';
+    else out += '<p class="ayuda">Meta final: '+fmtNum(p.pesoObjetivo,1)+' kg.</p>';
+  } else {
+    var pr = Metas.progreso(m, tendenciaActual());
+    var estado = m.estado === 'mantenimiento' ? 'Fase de mantenimiento hasta el '+esc(fechaDeKey(m.mantenerHasta).toLocaleDateString('es-CO',{day:'numeric',month:'long'}))+'.'
+               : m.estado === 'final' ? 'Meta final lograda: ahora el objetivo es mantenerla.' : 'Llevas '+Math.round(pr*100)+' % del camino.';
+    out += '<p><b>'+(m.estado === 'final' ? 'Mantener ' : 'Meta actual: ')+fmtNum(m.peso,1)+' kg</b>. Meta final: '+fmtNum(p.pesoObjetivo,1)+' kg.</p>'+
+      '<div class="barra" style="margin:8px 0"><i style="width:'+(m.estado === 'activa' ? pr*100 : 100).toFixed(0)+'%"></i></div><p class="ayuda">'+estado+'</p>'+
+      '<div class="links"><button class="btn-text" data-a="meta-editar">Cambiar mi meta</button></div>';
+  }
+  if (S.metaEditar) {
+    var ops = Metas.opciones(tendenciaActual(), p.pesoObjetivo, p.estatura);
+    out += ops.length ? '<div class="opciones-meta">'+ops.map(function(o, k){
+      return '<button class="opcion-grande" data-a="meta-elegir" data-peso="'+o.peso+'"><b>'+fmtNum(o.peso,1)+' kg</b><span>Bajar '+fmtNum(o.pct,1)+' %'+(k === 0 ? ', recomendado' : '')+'</span></button>'; }).join('')+'</div>'
+      : '<p class="ayuda">Ya estás en tu meta final o muy cerca de ella.</p>';
+  }
+  return out+'</section>';
+}
+function comidaPlanHTML(){
+  var p = S.perfil;
+  if (!puedeContar()) return '<section class="bloque"><h3>Tus comidas</h3><p class="ayuda">Por lo que indicaste en tu evaluación, VITALIA no cuenta calorías ni porciones; te guía con la forma de armar el plato.</p></section>';
+  var ex = p.excluir || [];
+  return '<section class="bloque"><h3>Tus comidas</h3><p class="leyenda">¿Cómo quieres llevar la cuenta?</p>'+
+    '<label class="opcion"><input type="radio" name="modo-comida" data-pref-comida="calorias"'+(modoComida() === 'calorias' ? ' checked' : '')+'><div><b>Calorías y proteína</b><span>Números aproximados de cada comida.</span></div></label>'+
+    '<label class="opcion"><input type="radio" name="modo-comida" data-pref-comida="mano"'+(modoComida() === 'mano' ? ' checked' : '')+'><div><b>Método de la mano</b><span>Porciones con tu mano, sin números. '+
+      (p.sexo === 'h' ? 'Por comida: 2 palmas de proteína, 2 puños de carbohidrato, 2 manos de verdura y 2 pulgares de grasa.' : 'Por comida: 1 palma de proteína, 1 puño de carbohidrato, 1 mano de verdura y 1 pulgar de grasa.')+'</span></div></label>'+
+    '<label class="opcion"><input type="checkbox" data-pref-preguntar'+(p.preguntarComida !== false ? ' checked' : '')+'><div><b>Preguntarme qué comí</b><span>Al confirmar una comida. Siempre puedes decir «Ahora no».</span></div></label>'+
+    '<p class="leyenda" style="margin-top:18px">Lo que no comes</p>'+
+    Object.keys(Comer.NOMBRES_EXCLUSION).map(function(k){
+      return '<label class="opcion"><input type="checkbox" data-pref-excluir="'+k+'"'+(ex.indexOf(k) !== -1 ? ' checked' : '')+'><div><b>'+Comer.NOMBRES_EXCLUSION[k]+'</b></div></label>'; }).join('')+
+    '<p class="nota">Los valores de los alimentos son aproximados, basados en tablas de composición como la del ICBF.</p></section>';
+}
+async function guardarPerfil(){ await Store.set('perfil', S.perfil); }
 
 /* ---------- Evaluación inicial ---------- */
 function datosIniciales(){
@@ -942,6 +1186,12 @@ var PASOS = {
       if (d.merienda) hs.push(d.meriendaHora);
       if (d.caminata) { hs.push(d.caminataHora); var m = num(d.caminataMin); if (!(m >= 5 && m <= 180)) return 'La caminata debe durar entre 5 y 180 minutos.'; }
       if (hs.some(function(h){ return !/^\d{2}:\d{2}$/.test(h || ''); })) return 'Completa todas las horas.'; return null; }},
+  meta: {t:'Tu primera meta', i:'Bajar entre 5 y 10 % de tu peso ya mejora la presión, el azúcar en la sangre y el colesterol en muchas personas, y es más alcanzable. Al lograrla, fijamos la siguiente.',
+    html:function(){ var d = S.onboarding.datos, ops = Metas.opciones(num(d.peso), num(d.pesoObjetivo), num(d.estatura));
+      if (!d.metaPeso || !ops.some(function(o){ return String(o.peso) === String(d.metaPeso); })) d.metaPeso = String(ops[0].peso);
+      return ops.map(function(o, k){ return radio('metaPeso', String(o.peso), fmtNum(o.peso,1)+' kg'+(k === 0 ? ' (recomendada)' : ''), 'Bajar '+fmtNum(o.pct,1)+' %, unos '+fmtNum(num(d.peso) - o.peso,1)+' kg.'); }).join('')+
+        '<p class="ayuda">Tu meta final sigue siendo '+fmtNum(num(d.pesoObjetivo),1)+' kg.</p>'; },
+    validar:function(d){ return d.metaPeso ? null : 'Elige tu primera meta.'; }},
   seguridad: {t:'Antes de calcular', i:'Algunas situaciones necesitan acompañamiento profesional. Si marcas alguna, VITALIA no te propondrá comer menos y te sugerirá definir tu objetivo con un especialista.',
     html:function(){ return check('seguridad.embarazo','Estoy en embarazo')+check('seguridad.lactancia','Estoy lactando')+
       check('seguridad.tca','Tengo o he tenido un trastorno de la conducta alimentaria','Por ejemplo anorexia, bulimia o atracones.')+
@@ -949,7 +1199,11 @@ var PASOS = {
       '<p class="ayuda">Esta información se guarda solo en tu dispositivo.</p>'; },
     validar:function(){ return null; }}
 };
-function pasosActivos(){ return S.onboarding.edicion ? ['sobre','medidas','actividad','seguridad'] : ['sobre','medidas','actividad','horarios','seguridad']; }
+function pasosActivos(){
+  var l = S.onboarding.edicion ? ['sobre','medidas','actividad','seguridad'] : ['sobre','medidas','actividad','horarios','seguridad'];
+  if (aplicaMeta(S.onboarding.datos)) l.push('meta');
+  return l;
+}
 function onboardingHTML(){
   var ob = S.onboarding, lista = pasosActivos(), clave = lista[ob.paso], P = PASOS[clave];
   var ultimo = ob.paso === lista.length - 1;
@@ -966,7 +1220,13 @@ async function finalizarOnboarding(){
   var previo = S.perfil;
   var perfil = {nombre:d.nombre.trim(), edad:Math.round(num(d.edad)), sexo:d.sexo, estatura:num(d.estatura), peso:num(d.peso),
     pesoObjetivo:num(d.pesoObjetivo), actividad:d.actividad, seguridad:Object.assign({}, d.seguridad),
-    creado:(previo && previo.creado) || hoyKey()};
+    creado:(previo && previo.creado) || diaKey(),
+    excluir:(previo && previo.excluir) || [], modoComida:(previo && previo.modoComida) || 'calorias',
+    preguntarComida:previo ? previo.preguntarComida : true};
+  if (aplicaMeta(d)) {
+    var mp = num(d.metaPeso);
+    perfil.meta = (previo && previo.meta && previo.meta.peso === mp && previo.meta.estado === 'activa') ? previo.meta : Metas.nueva(perfil.peso, mp, diaKey());
+  } else if (previo && previo.meta) perfil.meta = previo.meta;
   S.perfil = perfil; await Store.set('perfil', perfil);
   if (!previo || previo.peso !== perfil.peso) await guardarPeso(perfil.peso);
   if (!edicion) { S.plantillas = plantillasDesde(d); await Store.set('plantillas', S.plantillas); }
@@ -977,7 +1237,7 @@ async function finalizarOnboarding(){
   render(); iniciarReloj(); window.scrollTo(0,0);
 }
 async function guardarPeso(p){
-  var hoy = hoyKey();
+  var hoy = diaKey();
   S.pesos = S.pesos.filter(function(x){ return x.fecha !== hoy; });
   S.pesos.push({fecha:hoy, peso:p});
   await Store.set('pesos', S.pesos);
@@ -1037,13 +1297,14 @@ function render(){
   if (S.onboarding) { nav.hidden = true; app.innerHTML = bannerHTML()+onboardingHTML(); renderToast(); return; }
   nav.hidden = false; nav.innerHTML = navHTML();
   var v = '';
-  if (S.tab === 'hoy') v = cabeceraHTML()+heroHTML()+ayunoTarjetaHTML()+sugerenciaHTML()+diaHTML()+diarioHTML();
+  if (S.tab === 'hoy') v = cabeceraHTML()+heroHTML()+ayunoTarjetaHTML()+(metaTarjetaHTML() || sugerenciaHTML())+comidaHTML()+diaHTML()+diarioHTML();
   else if (S.tab === 'ayuno') v = ayunoVistaHTML();
   else if (S.tab === 'plan') v = planHTML();
   else if (S.tab === 'agenda') v = agendaHTML();
   else if (S.tab === 'progreso') v = progresoHTML();
   else v = perfilHTML();
   app.innerHTML = bannerHTML()+v;
+  renderHoja();
   renderToast();
   Nativo.reprogramar();
 }
@@ -1059,7 +1320,7 @@ document.addEventListener('click', async function(e){
       if (b.dataset.tab === 'agenda') S.edicion = JSON.parse(JSON.stringify(S.plantillas));
       if (b.dataset.tab !== 'plan') S.recienCreado = false;
       S.tab = b.dataset.tab; S.abierto = S.posponerDe = S.horaDe = null; S.importPendiente = null;
-      S.ayunoAccion = null; S.confirmarPausa = false; if (b.dataset.tab === 'ayuno' && !S.ayuno.activo) S.ayunoFlujo = null;
+      S.ayunoAccion = null; S.confirmarPausa = false; S.hoja = null; S.metaEditar = false; if (b.dataset.tab === 'ayuno' && !S.ayuno.activo) S.ayunoFlujo = null;
       render(); window.scrollTo(0,0); break;
     case 'abrir': S.abierto = S.abierto === id ? null : id; S.posponerDe = S.horaDe = null; render(); break;
     case 'hacer': await accion(id, b.dataset.e); break;
@@ -1070,7 +1331,7 @@ document.addEventListener('click', async function(e){
       var inp = document.getElementById('hora-'+b.dataset.ctx+'-'+id);
       var v = inp && inp.value;
       if (!v) return;
-      if (aMin(v) > ahoraMin()) { mostrarToast('Esa hora todavía no ha llegado. Elige una anterior.'); renderToast(); return; }
+      if (ordenMin(v) > ahoraDia()) { mostrarToast('Esa hora todavía no ha llegado. Elige una anterior.'); renderToast(); return; }
       await accion(id, 'completada', {hora:v}); break;
     }
     case 'cancelar': S.posponerDe = S.horaDe = null; render(); break;
@@ -1093,7 +1354,7 @@ document.addEventListener('click', async function(e){
     case 'ayuno-iniciar': {
       var ms = b.dataset.hora ? msHoy(b.dataset.hora) : Date.now();
       var antesA = JSON.stringify(S.ayunos);
-      var nueva = Ayuno.nueva(S.ayuno, hoyKey(new Date(ms)), ms);
+      var nueva = Ayuno.nueva(S.ayuno, diaKey(new Date(ms)), ms);
       S.ayunos.push(nueva); await guardarAyunos(); S.ayunoAccion = null;
       mostrarToast(frase('Ayuno iniciado. Termina a las '+fmtHora(hhmmDeMs(Ayuno.progreso(nueva, ms).finPrevisto))), null, antesA); render(); break;
     }
@@ -1123,7 +1384,7 @@ document.addEventListener('click', async function(e){
     }
     case 'ayuno-hora-inicio': {
       var hi = $('#ayuno-hora').value; if (!hi) return;
-      if (aMin(hi) > ahoraMin()) { mostrarToast('Esa hora todavía no ha llegado.'); renderToast(); return; }
+      if (ordenMin(hi) > ahoraDia()) { mostrarToast('Esa hora todavía no ha llegado.'); renderToast(); return; }
       var antesI = JSON.stringify(S.ayunos), msI = msHoy(hi);
       var ni = Ayuno.nueva(S.ayuno, S.dia.fecha, msI); S.ayunos.push(ni); await guardarAyunos(); S.ayunoAccion = null;
       mostrarToast(frase('Ayuno iniciado. Termina a las '+fmtHora(hhmmDeMs(Ayuno.progreso(ni, msI).finPrevisto))), null, antesI); render(); break;
@@ -1162,7 +1423,7 @@ document.addEventListener('click', async function(e){
     case 'ob-cancelar': S.onboarding = null; render(); break;
     case 'editar-perfil': {
       var p = S.perfil, d = datosIniciales();
-      Object.assign(d, {nombre:p.nombre, edad:String(p.edad), sexo:p.sexo, estatura:String(p.estatura).replace('.',','),
+      Object.assign(d, {metaPeso:p.meta ? String(p.meta.peso) : '', nombre:p.nombre, edad:String(p.edad), sexo:p.sexo, estatura:String(p.estatura).replace('.',','),
         peso:String(p.peso).replace('.',','), pesoObjetivo:String(p.pesoObjetivo).replace('.',','), actividad:p.actividad,
         seguridad:Object.assign({}, p.seguridad)});
       S.onboarding = {paso:0, datos:d, edicion:true}; render(); window.scrollTo(0,0); break;
@@ -1186,14 +1447,80 @@ document.addEventListener('click', async function(e){
     case 'ag-guardar': {
       if (S.edicion.some(function(x){ return !x.nombre.trim(); })) { $('#ag-error').textContent = 'Cada actividad necesita un nombre.'; return; }
       if (S.edicion.some(function(x){ return !/^\d{2}:\d{2}$/.test(x.hora); })) { $('#ag-error').textContent = 'Revisa las horas: todas deben estar completas.'; return; }
-      S.plantillas = S.edicion.map(function(x){ return Object.assign({}, x, {nombre:x.nombre.trim()}); }).sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+      S.plantillas = S.edicion.map(function(x){ return Object.assign({}, x, {nombre:x.nombre.trim()}); }).sort(function(a,b){ return ordenMin(a.hora) - ordenMin(b.hora); });
       await Store.set('plantillas', S.plantillas);
-      S.dia.items = Agenda.sincronizar(S.dia.items, S.plantillas, S.dia.fecha, ahoraMin() - 30);
+      S.dia.items = Agenda.sincronizar(S.dia.items, S.plantillas, S.dia.fecha, ahoraDia() - 30);
       await guardarDia(); calcularSugerencias(); await tick(false);
       S.edicion = JSON.parse(JSON.stringify(S.plantillas));
       mostrarToast('Cambios guardados.'); render(); break;
     }
     case 'exportar': await exportar(); break;
+    case 'sugerir': abrirHoja({modo:'sugerir', momento:b.dataset.m || momentoActual()}); render(); break;
+    case 'anotar': abrirHoja({modo:'menu'}); render(); break;
+    case 'hoja-cerrar': S.hoja = null; render(); break;
+    case 'hoja-momento': S.hoja.momento = b.dataset.m; render(); break;
+    case 'hoja-modo': S.hoja.modo = b.dataset.modo; if (b.dataset.modo === 'menu') { S.hoja.items = []; S.hoja.origen = null; S.hoja.nombre = null; } render(); break;
+    case 'hoja-plato': {
+      var pt = PLATOS.find(function(x){ return x.id === id; }); if (!pt) return;
+      Object.assign(S.hoja, {modo:'armar', nombre:pt.n, origen:pt.id, items:pt.comp.map(function(c){ return {a:c[0], n:c[1]}; })}); render(); break;
+    }
+    case 'hoja-add': {
+      var ya = S.hoja.items.find(function(x){ return x.a === id; });
+      if (ya) ya.n += pasoDe(id); else S.hoja.items.push({a:id, n:1});
+      S.hoja.busca = ''; render(); break;
+    }
+    case 'hoja-n': {
+      var x = S.hoja.items[+b.dataset.i]; if (!x) return;
+      x.n = Math.round((x.n + Number(b.dataset.d)*pasoDe(x.a))*4)/4;
+      if (x.n <= 0) S.hoja.items.splice(+b.dataset.i, 1);
+      render(); break;
+    }
+    case 'hoja-mano': { var k2 = b.dataset.k; S.hoja.mano[k2] = Math.max(0, S.hoja.mano[k2] + Number(b.dataset.d)); render(); break; }
+    case 'hoja-guardar': {
+      var h = S.hoja; if (!h.items.length) return;
+      var nom = h.nombre || h.items.slice(0, 2).map(function(x){ var n = ALIMENTOS[x.a].n; return n.charAt(0).toUpperCase()+n.slice(1); }).join(' y ')+(h.items.length > 2 ? ' y más' : '');
+      await registrarComida({momento:h.momento, instId:h.instId || null, modo:'alimentos', items:h.items, nombre:nom, origen:h.origen || null});
+      S.hoja = null; render(); break;
+    }
+    case 'hoja-guardar-mano': {
+      var mm = S.hoja.mano; if (!mm.proteina && !mm.carbo && !mm.verdura && !mm.grasa) return;
+      await registrarComida({momento:S.hoja.momento, instId:S.hoja.instId || null, modo:'mano', mano:Object.assign({}, mm), nombre:'Plato medido con la mano', origen:null});
+      S.hoja = null; render(); break;
+    }
+    case 'prop-elegir': {
+      var op = S.hoja.opciones[+b.dataset.k]; S.ultimaPropuesta[S.hoja.momento] = op;
+      mostrarToast('Buen plan. Cuando termines, confírmalo y lo anoto por ti.'); S.hoja = null; render(); break;
+    }
+    case 'prop-comida': {
+      var op2 = S.hoja.opciones[+b.dataset.k], mo = S.hoja.momento, itM = itemDeMomento(mo);
+      await registrarComida({momento:mo, instId:itM ? itM.id : null, modo:'alimentos', items:op2.items, nombre:op2.n, origen:op2.id});
+      S.hoja = null;
+      if (itM && ['pendiente','programada','pospuesta','en_curso'].indexOf(itM.estado) !== -1) await accion(itM.id, 'completada', {sinHoja:true});
+      else render();
+      break;
+    }
+    case 'registrar-propuesta': {
+      var op3 = S.ultimaPropuesta[S.hoja.momento]; if (!op3) return;
+      await registrarComida({momento:S.hoja.momento, instId:S.hoja.instId || null, modo:'alimentos', items:op3.items, nombre:op3.n, origen:op3.id});
+      delete S.ultimaPropuesta[S.hoja.momento]; S.hoja = null; render(); break;
+    }
+    case 'comida-quitar':
+      S.comidas = S.comidas.filter(function(c){ return c.id !== id; }); await guardarComidas(); mostrarToast('Quitado.'); render(); break;
+    case 'meta-editar': S.metaEditar = !S.metaEditar; render(); break;
+    case 'meta-elegir':
+      S.perfil.meta = Metas.nueva(tendenciaActual(), Number(b.dataset.peso), S.dia.fecha); S.metaEditar = false; await guardarPerfil();
+      mostrarToast(frase('Tu meta ahora es '+fmtNum(S.perfil.meta.peso,1)+' kg')); render(); break;
+    case 'meta-mantener':
+      S.perfil.meta.estado = 'mantenimiento'; S.perfil.meta.mantenerHasta = sumarDias(S.dia.fecha, Metas.MANTENER_DIAS); await guardarPerfil();
+      mostrarToast('Fase de mantenimiento: 4 semanas comiendo lo que gastas.'); render(); break;
+    case 'meta-siguiente': {
+      var sg = Metas.opciones(tendenciaActual(), S.perfil.pesoObjetivo, S.perfil.estatura)[0];
+      if (sg) { S.perfil.meta = Metas.nueva(tendenciaActual(), sg.peso, S.dia.fecha); mostrarToast(frase('Siguiente meta: '+fmtNum(sg.peso,1)+' kg')); }
+      else { S.perfil.meta.estado = 'final'; mostrarToast('Llegaste a tu meta final.'); }
+      await guardarPerfil(); render(); break;
+    }
+    case 'meta-final': S.perfil.meta.estado = 'final'; await guardarPerfil(); mostrarToast('Ahora el objetivo es mantener tu peso.'); render(); break;
+    case 'meta-info-ok': S.descartadas.metaInfo = true; S.metaNueva = false; await Store.set('descartadas', S.descartadas); render(); break;
     case 'nativo-exactas': await Nativo.pedirExactas(); render(); break;
     case 'importar': { var f = document.getElementById('archivo-importar'); if (f) f.click(); break; }
     case 'imp-cancelar': S.importPendiente = null; render(); break;
@@ -1203,7 +1530,7 @@ document.addEventListener('click', async function(e){
       await Store.borrarTodo();
       if (Nativo.activo) { try { var pn = await Nativo.plugin('LocalNotifications').getPending(); if (pn.notifications.length) await Nativo.plugin('LocalNotifications').cancel({notifications:pn.notifications.map(function(n){ return {id:n.id}; })}); } catch (e) {} Nativo.firma = null; }
       Object.assign(S, {perfil:null, plantillas:[], pesos:[], dia:null, historial:[], diarios:[], diario:{}, sugerencias:[], descartadas:{},
-        prefs:Object.assign({}, Recordatorios.PREDETERMINADO), tab:'hoy', ayuno:{activo:false}, ayunos:[], ayunoFlujo:null, totalEventos:0, confirmarBorrado:false,
+        prefs:Object.assign({}, Recordatorios.PREDETERMINADO), tab:'hoy', ayuno:{activo:false}, ayunos:[], ayunoFlujo:null, comidas:[], hoja:null, ultimaPropuesta:{}, metaNueva:false, totalEventos:0, confirmarBorrado:false,
         onboarding:{paso:0, datos:datosIniciales()}});
       ocultarToast(); render(); window.scrollTo(0,0); break;
   }
@@ -1233,6 +1560,17 @@ function alCambiar(e){
     var vv = Ayuno.finValido(t.value) ? Ayuno.ventana(S.ayunoFlujo) : null, el = document.getElementById('af-ventana');
     if (el) el.textContent = vv ? frase('Tu ventana de comida sería de '+fmtHora(vv.inicio)+' a '+fmtHora(vv.fin)) : 'Elige una hora entre la 1:00 p. m. y las 11:00 p. m.';
   }
+  if (t.hasAttribute('data-hoja-buscar') && S.hoja) {
+    S.hoja.busca = t.value; var rz = document.getElementById('hoja-resultados');
+    if (rz) rz.innerHTML = resultadosHTML(t.value, Comer.excluidas(S.perfil.excluir));
+  }
+  if (t.dataset.prefComida && e.type === 'change') { S.perfil.modoComida = t.dataset.prefComida; guardarPerfil(); }
+  if (t.hasAttribute('data-pref-preguntar') && e.type === 'change') { S.perfil.preguntarComida = t.checked; guardarPerfil(); }
+  if (t.dataset.prefExcluir && e.type === 'change') {
+    var lista = (S.perfil.excluir || []).filter(function(k){ return k !== t.dataset.prefExcluir; });
+    if (t.checked) lista.push(t.dataset.prefExcluir);
+    S.perfil.excluir = lista; guardarPerfil();
+  }
   if (t.dataset.pref && e.type === 'change') { S.prefs[t.dataset.pref] = Number(t.value); Store.set('prefs', S.prefs); Nativo.reprogramar(); }
   if (t.dataset.aCambio === 'notif' && e.type === 'change') activarNotificaciones(t.checked);
   if (t.hasAttribute('data-diario-nota')) {
@@ -1245,6 +1583,7 @@ document.addEventListener('input', alCambiar);
 document.addEventListener('change', alCambiar);
 document.addEventListener('toggle', function(e){ if (e.target.id === 'diario') S.diarioAbierto = e.target.open; }, true);
 document.addEventListener('keydown', function(e){
+  if (e.key === 'Escape' && S.hoja) { S.hoja = null; render(); return; }
   if (e.key === 'Enter' && e.target.id === 'nuevo-peso') { e.preventDefault(); document.querySelector('[data-a="peso-guardar"]').click(); }
 });
 
@@ -1261,6 +1600,10 @@ async function cargar(){
   S.ayunos = await Store.get('ayunos') || [];
   S.totalEventos = await Store.contarEventos();
   if (!S.perfil) { S.onboarding = {paso:0, datos:datosIniciales()}; return; }
+  if (!S.perfil.meta && aplicaMeta({peso:S.perfil.peso, pesoObjetivo:S.perfil.pesoObjetivo, estatura:S.perfil.estatura, seguridad:S.perfil.seguridad})) {
+    S.perfil.meta = Metas.nueva(S.perfil.peso, Metas.opciones(S.perfil.peso, S.perfil.pesoObjetivo, S.perfil.estatura)[0].peso, diaKey());
+    await guardarPerfil(); S.metaNueva = true;
+  }
   await prepararDia();
 }
 (async function iniciar(){

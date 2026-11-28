@@ -3,7 +3,7 @@
    recordatorios) y seguimiento. Sin interfaz ni almacenamiento:
    todo se comprueba con pruebas/nucleo.test.js. */
 'use strict';
-var VERSION = '1.2.0';
+var VERSION = '1.3.0';
 
 /* ---------- Utilidades ---------- */
 var pad = function(n){ return String(n).padStart(2,'0'); };
@@ -15,6 +15,13 @@ var aMin = function(hhmm){ var p = String(hhmm).split(':').map(Number); return p
 var deMin = function(m){ m = Math.max(0, Math.min(1439, Math.round(m))); return pad(Math.floor(m/60))+':'+pad(m%60); };
 var ahoraMin = function(){ var d = new Date(); return d.getHours()*60+d.getMinutes(); };
 var redondear5 = function(m){ return Math.round(m/5)*5; };
+/* El día de VITALIA va de 4:00 a. m. a 4:00 a. m.: lo que pasa de madrugada
+   (acostarse a las 12:30, una cena tardía) cuenta como parte del día anterior. */
+var CORTE_DIA = 240;
+var ordenMin = function(hhmm){ return (aMin(hhmm) - CORTE_DIA + 1440) % 1440; };
+var desdeOrden = function(m){ m = Math.max(0, Math.min(1439, Math.round(m))); return deMin((m + CORTE_DIA) % 1440); };
+var diaKey = function(d){ d = d || new Date(); return hoyKey(new Date(d.getTime() - CORTE_DIA*60000)); };
+var ahoraDia = function(){ return ordenMin(deMin(ahoraMin())); };
 var fmtHora = function(hhmm){ var p = String(hhmm).split(':').map(Number); var h = p[0], m = p[1]; var suf = h < 12 ? 'a.\u00a0m.' : 'p.\u00a0m.'; var h12 = h % 12 === 0 ? 12 : h % 12; return h12+':'+pad(m)+'\u00a0'+suf; };
 var fmtNum = function(n, dec){ dec = dec || 0; return Number(n).toLocaleString('es-CO', {minimumFractionDigits:dec, maximumFractionDigits:dec}); };
 var num = function(v){ var n = parseFloat(String(v == null ? '' : v).replace(',','.')); return isNaN(n) ? NaN : n; };
@@ -51,7 +58,7 @@ var Nutricion = {
     var s = p.seguridad || {};
     var supervisado = !!(s.embarazo || s.lactancia || s.tca || s.medica);
     var avisos = [];
-    var modo, objetivo, deficit = 0;
+    var modo, objetivo, deficit = 0, mantenimiento = false, metaAlcanzada = false;
 
     if (supervisado) {
       modo = 'supervisado'; objetivo = get;
@@ -59,8 +66,10 @@ var Nutricion = {
     } else if (imc < R.imcMin) {
       modo = 'mantener'; objetivo = get;
       avisos.push('Tu IMC actual está por debajo de 18,5, así que VITALIA no propone bajar de peso. Si te preocupa tu peso, conviene revisarlo con un profesional.');
-    } else if (p.pesoObjetivo >= p.peso) {
-      modo = 'mantener'; objetivo = get;
+    } else if (p.meta && p.meta.estado === 'mantenimiento') {
+      modo = 'mantener'; objetivo = get; mantenimiento = true;
+    } else if ((p.pesoTendencia || p.peso) <= (p.meta && p.meta.estado === 'activa' ? p.meta.peso : p.pesoObjetivo)) {
+      modo = 'mantener'; objetivo = get; metaAlcanzada = !!(p.meta && p.meta.estado === 'activa');
     } else {
       modo = 'bajar';
       if (get <= piso) {
@@ -85,7 +94,7 @@ var Nutricion = {
     var grasa = Math.round(objetivo*R.grasaPct/9);
     var carbos = Math.max(0, Math.round((objetivo - proteina*4 - grasa*9)/4));
     return {tmb:tmb, factor:factor, get:get, imc:imc, piso:piso, modo:modo, deficit:deficit, objetivo:objetivo,
-            pesoRef:pesoRef, proteina:proteina, grasa:grasa, carbos:carbos, avisos:avisos};
+            pesoRef:pesoRef, proteina:proteina, grasa:grasa, carbos:carbos, avisos:avisos, mantenimiento:mantenimiento, metaAlcanzada:metaAlcanzada};
   }
 };
 
@@ -154,14 +163,14 @@ var Agenda = {
   generar: function(plantillas, fecha, desde){
     var self = this;
     return plantillas
-      .filter(function(pl){ return self.aplicaHoy(pl, fecha) && (desde == null || aMin(pl.hora) >= desde); })
+      .filter(function(pl){ return self.aplicaHoy(pl, fecha) && (desde == null || ordenMin(pl.hora) >= desde); })
       .map(function(pl){ return self.nueva(pl, fecha); });
   },
   /* Al llegar su hora una actividad pasa a «por confirmar». Nunca a «hecha». */
   vencer: function(items, ahora){
     var cambios = [];
     items.forEach(function(i){
-      if ((i.estado === 'programada' || i.estado === 'pospuesta') && aMin(i.horaActual) <= ahora) {
+      if ((i.estado === 'programada' || i.estado === 'pospuesta') && ordenMin(i.horaActual) <= ahora) {
         cambios.push({i:i, de:i.estado}); i.estado = 'pendiente';
       }
     });
@@ -178,14 +187,14 @@ var Agenda = {
     opciones = opciones || {};
     if (!this.puede(i.estado, a)) return false;
     if (a === 'completada') {
-      var h = opciones.hora || deMin(ahora);
-      if (aMin(h) > ahora) return false;
+      var h = opciones.hora || desdeOrden(ahora);
+      if (ordenMin(h) > ahora) return false;
       i.horaReal = h;
     }
-    if (a === 'en_curso') i.inicio = deMin(ahora);
+    if (a === 'en_curso') i.inicio = desdeOrden(ahora);
     if (a === 'pospuesta') {
-      var base = Math.max(ahora, aMin(i.horaActual));
-      i.horaActual = deMin(Math.min(1439, base + opciones.min));
+      var base = Math.max(ahora, ordenMin(i.horaActual));
+      i.horaActual = desdeOrden(Math.min(1439, base + opciones.min));
       i.pospuestas += 1; i.avisos = 0; i.ultimoAviso = null;
     }
     i.estado = a;
@@ -201,13 +210,13 @@ var Agenda = {
       var i = porPl.get(pl.id);
       if (i) {
         if (i.estado === 'programada') { i.tipo = pl.tipo; i.nombre = pl.nombre; i.horaProgramada = pl.hora; i.horaActual = pl.hora; }
-      } else if (desde == null || aMin(pl.hora) >= desde) {
+      } else if (desde == null || ordenMin(pl.hora) >= desde) {
         out.push(self.nueva(pl, fecha));
       }
     });
     return out;
   },
-  ordenar: function(items){ return items.slice().sort(function(a,b){ return aMin(a.horaActual) - aMin(b.horaActual); }); }
+  ordenar: function(items){ return items.slice().sort(function(a,b){ return ordenMin(a.horaActual) - ordenMin(b.horaActual); }); }
 };
 
 /* ---------- Recordatorios ----------
@@ -220,9 +229,9 @@ var Recordatorios = {
     if (avisosHoy >= prefs.maxDia) return false;
     if ((i.avisos || 0) >= 1 + prefs.reavisos) return false;
     if (!i.ultimoAviso) return true;
-    return ahora - aMin(i.ultimoAviso) >= prefs.intervalo;
+    return ahora - ordenMin(i.ultimoAviso) >= prefs.intervalo;
   },
-  marcar: function(i, ahora){ i.avisos = (i.avisos || 0) + 1; i.ultimoAviso = deMin(ahora); }
+  marcar: function(i, ahora){ i.avisos = (i.avisos || 0) + 1; i.ultimoAviso = desdeOrden(ahora); }
 };
 
 /* ---------- Aprendizaje de comportamiento ----------
@@ -243,12 +252,12 @@ var Aprendizaje = {
 
       // 1. El horario real se aleja de forma consistente del programado
       var reales = ocurrencias.filter(function(o){ return o.i.estado === 'completada' && o.i.horaReal; })
-                              .map(function(o){ return aMin(o.i.horaReal); });
+                              .map(function(o){ return ordenMin(o.i.horaReal); });
       if (reales.length >= R.minMuestras) {
-        var med = mediana(reales), prog = aMin(pl.hora), delta = med - prog;
+        var med = mediana(reales), prog = ordenMin(pl.hora), delta = med - prog;
         var mismoLado = reales.filter(function(m){ return Math.sign(m - prog) === Math.sign(delta) && Math.abs(m - prog) >= 10; }).length;
         if (Math.abs(delta) >= R.umbralMin && mismoLado/reales.length >= R.consistencia) {
-          var nueva = deMin(redondear5(med));
+          var nueva = desdeOrden(redondear5(med));
           if (nueva !== pl.hora) {
             out.push({tipo:'horario', plantillaId:pl.id, nombre:pl.nombre, actual:pl.hora, nueva:nueva, muestras:reales.length});
             return;
@@ -290,7 +299,7 @@ function plantillasDesde(d){
   }
   if (d.merienda) add('merienda', d.meriendaHora);
   if (d.caminata) add('caminata', d.caminataHora, 'Caminata de '+d.caminataMin+' minutos');
-  return p.sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+  return p.sort(function(a,b){ return ordenMin(a.hora) - ordenMin(b.hora); });
 }
 
 var fmtDur = function(ms){ var m = Math.max(0, Math.round(ms/60000)); var h = Math.floor(m/60); m = m % 60; return h ? h+' h'+(m ? ' '+pad(m)+' min' : '') : m+' min'; };
@@ -335,19 +344,19 @@ var Ayuno = {
      apertura; lo que queda tarde, a media hora antes del cierre. Si una comida
      movida queda a menos de 2 horas de otra, se propone quitarla. */
   ajustarComidas: function(plantillas, cfg){
-    var R = this.REGLAS, v = this.ventana(cfg), I = aMin(v.inicio), F = aMin(v.fin) - R.margenCierre;
+    var R = this.REGLAS, v = this.ventana(cfg), I = ordenMin(v.inicio), F = ordenMin(v.fin) - R.margenCierre;
     var copia = plantillas.map(function(p){ return Object.assign({}, p); });
     var comidas = copia.filter(function(p){ return COMIDAS.indexOf(p.tipo) !== -1; });
     comidas.forEach(function(p){
-      var h = aMin(p.hora), n = h < I ? I : (h > F ? F : h);
-      p._movida = n !== h; p._de = p.hora; p.hora = deMin(n);
+      var h = ordenMin(p.hora), n = h < I ? I : (h > F ? F : h);
+      p._movida = n !== h; p._de = p.hora; p.hora = desdeOrden(n);
     });
-    comidas.sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+    comidas.sort(function(a,b){ return ordenMin(a.hora) - ordenMin(b.hora); });
     var quitar = new Set(), kept = [];
     var comparten = function(a, b){ return (a.dias || TODOS_LOS_DIAS).some(function(d){ return (b.dias || TODOS_LOS_DIAS).indexOf(d) !== -1; }); };
     comidas.forEach(function(c){
       var last = kept[kept.length-1];
-      if (last && comparten(last, c) && aMin(c.hora) - aMin(last.hora) < R.separacionComidas && (last._movida || c._movida)) {
+      if (last && comparten(last, c) && ordenMin(c.hora) - ordenMin(last.hora) < R.separacionComidas && (last._movida || c._movida)) {
         if (last._movida) { quitar.add(last.id); kept[kept.length-1] = c; } else quitar.add(c.id);
       } else kept.push(c);
     });
@@ -358,7 +367,7 @@ var Ayuno = {
     });
     var nuevas = copia.filter(function(p){ return !quitar.has(p.id); })
       .map(function(p){ delete p._movida; delete p._de; return p; })
-      .sort(function(a,b){ return aMin(a.hora) - aMin(b.hora); });
+      .sort(function(a,b){ return ordenMin(a.hora) - ordenMin(b.hora); });
     return {plantillas:nuevas, cambios:cambios, ventana:v};
   },
 
@@ -391,7 +400,7 @@ var Ayuno = {
     var v = this.ventana(cfg);
     var deHoy = ses.filter(function(x){ return x.fecha === fecha; }).pop() || null;
     var anterior = ses.filter(function(x){ return x.estado === 'completado' || x.estado === 'roto'; }).pop() || null;
-    if (!deHoy && ahoraM >= aMin(v.fin)) return {modo:'iniciar', ventana:v};
+    if (!deHoy && ahoraM >= ordenMin(v.fin)) return {modo:'iniciar', ventana:v};
     return {modo:'ventana', ventana:v, deHoy:deHoy, anterior:anterior};
   },
   guia: function(e){
@@ -428,9 +437,17 @@ var Ayuno = {
 var Guia = {
   /* Reparto de las calorías del día entre comidas (el almuerzo pesa un poco más, como es costumbre en Colombia). */
   PESOS: {desayuno:1, almuerzo:1.2, cena:1, merienda:0.5},
-  metaComida: function(item, items, plan){
+  /* Sin registros: reparte la meta del día. Con registros: reparte lo que falta
+     entre las comidas que aún no se han hecho. */
+  metaComida: function(item, items, plan, consumido){
     var P = this.PESOS;
     if (!plan || plan.modo === 'supervisado' || !P[item.tipo]) return null;
+    if (consumido && consumido.kcal > 0) {
+      var pend = items.filter(function(i){ return P[i.tipo] && i.estado !== 'completada' && i.estado !== 'no_realizada'; });
+      if (pend.indexOf(item) === -1) pend.push(item);
+      var tw = pend.reduce(function(s, i){ return s + P[i.tipo]; }, 0), fr = P[item.tipo]/tw;
+      return {kcal:Math.round(Math.max(0, plan.objetivo - consumido.kcal)*fr/10)*10, proteina:Math.round(Math.max(0, plan.proteina - consumido.p)*fr/5)*5};
+    }
     var comidas = items.filter(function(i){ return P[i.tipo] && i.estado !== 'no_realizada'; });
     var total = comidas.reduce(function(s, i){ return s + P[i.tipo]; }, 0) || P[item.tipo];
     var f = P[item.tipo]/total;
@@ -450,8 +467,8 @@ var Guia = {
     if (rompeAyuno && this.PESOS[item.tipo]) return 'Es tu primera comida después del ayuno: empieza por la proteína, sigue con las verduras y come despacio.';
     return this.CONSEJOS[item.tipo] || null;
   },
-  instruccion: function(item, items, plan, rompeAyuno){
-    var m = this.metaComida(item, items, plan), c = this.consejo(item, rompeAyuno);
+  instruccion: function(item, items, plan, rompeAyuno, consumido){
+    var m = this.metaComida(item, items, plan, consumido), c = this.consejo(item, rompeAyuno);
     var partes = [];
     if (m) partes.push('Apunta a unas '+fmtNum(m.kcal)+' kcal con unos '+m.proteina+' g de proteína.');
     if (c) partes.push(c);
@@ -464,7 +481,11 @@ var Guia = {
    programados por adelantado los avisos de hoy y de los próximos días.
    Cada vez que algo cambia, se recalculan todos. */
 var preguntaDe = function(i){ var t = TIPOS[i.tipo] || TIPOS.personal; return t.q || ('¿Hiciste esto: '+i.nombre.toLowerCase()+'?'); };
-var msDe = function(fecha, hhmm){ var f = fecha.split('-').map(Number), h = hhmm.split(':').map(Number); return new Date(f[0], f[1]-1, f[2], h[0], h[1], 0, 0).getTime(); };
+var msDe = function(fecha, hhmm){
+  var f = fecha.split('-').map(Number), h = hhmm.split(':').map(Number);
+  var extra = aMin(hhmm) < CORTE_DIA ? 1 : 0;
+  return new Date(f[0], f[1]-1, f[2] + extra, h[0], h[1], 0, 0).getTime();
+};
 
 var Programador = {
   REGLAS: {diasAdelante:2, maximo:64, margenMs:30000},
@@ -512,5 +533,114 @@ var Programador = {
       }
     }
     return out.sort(function(a,b){ return a.at - b.at; }).slice(0, R.maximo);
+  }
+};
+
+
+/* ---------- Metas de peso por etapas ----------
+   Una primera meta del 5 al 10 % del peso es más alcanzable y ya trae beneficios
+   para la salud. Al lograrla se propone mantener unas semanas o fijar la siguiente. */
+var Metas = {
+  PCTS: [5, 7, 10],
+  MANTENER_DIAS: 28,
+  opciones: function(peso, pesoObjetivo, estatura){
+    var min = Math.ceil(Nutricion.pesoParaImc(18.5, estatura)*2)/2, out = [], vistos = {};
+    this.PCTS.forEach(function(pct){
+      var v = Math.round(peso*(1 - pct/100)*2)/2;
+      v = Math.max(v, Math.ceil(pesoObjetivo*2)/2, min);
+      if (v < peso && !vistos[v]) { vistos[v] = 1; out.push({pct:Math.round((1 - v/peso)*1000)/10, peso:v}); }
+    });
+    return out;
+  },
+  nueva: function(pesoInicio, pesoMeta, fecha){ return {peso:pesoMeta, inicio:pesoInicio, desde:fecha, estado:'activa'}; },
+  progreso: function(meta, pesoActual){
+    var total = meta.inicio - meta.peso; if (total <= 0) return 1;
+    return Math.max(0, Math.min(1, (meta.inicio - pesoActual)/total));
+  }
+};
+
+/* ---------- Comer: registro de comidas, método de la mano y «¿Qué como ahora?» ---------- */
+var fraccion = function(n){
+  var e = Math.floor(n + 1e-9), r = Math.round((n - e)*4)/4, f = {0.25:'¼', 0.5:'½', 0.75:'¾'}[r] || '';
+  if (r === 1) { e += 1; f = ''; }
+  return (e ? String(e) : '') + f || '0';
+};
+var Comer = {
+  EXCLUSIONES: {vegetariano:['carne','cerdo','pescado'], sin_cerdo:['cerdo'], sin_pescado:['pescado'], sin_lacteos:['lacteo'], sin_huevo:['huevo']},
+  NOMBRES_EXCLUSION: {vegetariano:'Soy vegetariana o vegetariano', sin_cerdo:'No como cerdo', sin_pescado:'No como pescado ni mariscos', sin_lacteos:'No tomo lácteos', sin_huevo:'No como huevo'},
+  excluidas: function(pref){
+    var self = this, s = new Set();
+    (pref || []).forEach(function(k){ (self.EXCLUSIONES[k] || []).forEach(function(t){ s.add(t); }); });
+    return s;
+  },
+  permitido: function(id, excl){ var a = ALIMENTOS[id]; return !!a && !(a.t || []).some(function(t){ return excl.has(t); }); },
+  porcion: function(id, n){
+    var a = ALIMENTOS[id]; if (!a) return '';
+    return fraccion(n)+' '+(n > 1 ? a.up : a.u)+(a.de ? ' de '+a.n : '');
+  },
+  totales: function(items){
+    var t = {kcal:0, p:0, c:0, g:0, v:0};
+    (items || []).forEach(function(x){
+      var a = ALIMENTOS[x.a]; if (!a) return;
+      t.kcal += a.k*x.n; t.p += a.p*x.n; t.c += a.c*x.n; t.g += a.gr*x.n; t.v += (a.v || 0)*x.n;
+    });
+    return t;
+  },
+  /* Método de la mano: palma de proteína, puño de carbohidratos, mano abierta de verduras y pulgar de grasa. */
+  MANO: {kcal:{proteina:110, carbo:110, verdura:25, grasa:100}, gramos:{proteina:22, carbo:25, grasa:9}},
+  aMano: function(t){
+    var G = this.MANO.gramos;
+    return {proteina:t.p/G.proteina, carbo:Math.max(0, t.c - t.v*5)/G.carbo, verdura:t.v, grasa:t.g/G.grasa};
+  },
+  deMano: function(m){
+    var K = this.MANO.kcal, G = this.MANO.gramos;
+    return {kcal:m.proteina*K.proteina + m.carbo*K.carbo + m.verdura*K.verdura + m.grasa*K.grasa,
+            p:m.proteina*G.proteina, c:m.carbo*G.carbo + m.verdura*5, g:m.grasa*G.grasa, v:m.verdura};
+  },
+  manoPorComida: function(sexo){ var b = sexo === 'h' ? 2 : 1; return {proteina:b, carbo:b, verdura:b, grasa:b}; },
+  manoDelDia: function(perfil, nComidas, modo){
+    var b = this.manoPorComida(perfil.sexo), t = {};
+    Object.keys(b).forEach(function(k){ t[k] = b[k]*nComidas; });
+    if (modo === 'bajar') t.carbo = Math.max(nComidas*0.5, t.carbo - (perfil.sexo === 'h' ? 2 : 1));
+    return t;
+  },
+  totalRegistro: function(r){ return r.modo === 'mano' ? this.deMano(r.mano) : this.totales(r.items); },
+  delDia: function(registros){
+    var self = this, t = {kcal:0, p:0, c:0, g:0, v:0};
+    (registros || []).forEach(function(r){ var x = self.totalRegistro(r); Object.keys(t).forEach(function(k){ t[k] += x[k]; }); });
+    return t;
+  },
+  /* Tres propuestas que se acercan a lo que falta para esta comida. Ajusta la cantidad
+     del acompañante (arroz, arepa, papa…) para acercarse a las calorías. */
+  sugerir: function(o){
+    // o: {momento, meta:{kcal, proteina}, excluir:Set, recientes:[ids]}
+    var self = this, recientes = o.recientes || [];
+    if (o.meta.kcal < 150) return {ligero:true, opciones:[]};
+    var factores = [0.5, 0.75, 1, 1.25, 1.5, 2];
+    var cand = PROPUESTAS.filter(function(pr){
+      return pr.m.indexOf(o.momento) !== -1 && pr.comp.every(function(c){ return self.permitido(c[0], o.excluir || new Set()); });
+    }).map(function(pr){
+      var mejor = null;
+      factores.forEach(function(f){
+        var items = pr.comp.map(function(c){ return {a:c[0], n:c[2] ? Math.max(0.25, Math.round(c[1]*f*4)/4) : c[1]}; });
+        var t = self.totales(items), err = Math.abs(t.kcal - o.meta.kcal)/o.meta.kcal;
+        if (!mejor || err < mejor.err) mejor = {err:err, items:items, t:t};
+      });
+      var faltaProt = Math.max(0, o.meta.proteina*0.8 - mejor.t.p)/Math.max(1, o.meta.proteina);
+      var score = Math.max(0, mejor.err - 0.1) + faltaProt*1.5 + (recientes.indexOf(pr.id) !== -1 ? 0.5 : 0) + (pr.costo === 'bajo' ? 0 : 0.05);
+      return {id:pr.id, n:pr.n, costo:pr.costo, items:mejor.items, t:mejor.t, score:score};
+    });
+    cand.sort(function(a, b){ return a.score - b.score; });
+    return {ligero:false, opciones:cand.slice(0, 3)};
+  },
+  buscar: function(texto, excl){
+    var q = (texto || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+    var self = this;
+    return Object.keys(ALIMENTOS).filter(function(id){
+      if (!self.permitido(id, excl || new Set())) return false;
+      if (!q) return true;
+      var n = ALIMENTOS[id].n.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      return n.indexOf(q) !== -1;
+    }).slice(0, 40);
   }
 };
