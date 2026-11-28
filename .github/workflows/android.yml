@@ -1,0 +1,78 @@
+# Compila el APK de VITALIA en GitHub y lo publica en «Releases».
+# Se ejecuta con cada cambio en la rama main o a mano desde la pestaña Actions.
+name: APK Android
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-android
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Comprobar la llave de firma
+        env:
+          LLAVE_BASE64: ${{ secrets.VITALIA_LLAVE_BASE64 }}
+          LLAVE_CLAVE: ${{ secrets.VITALIA_LLAVE_CLAVE }}
+        run: |
+          if [ -z "$LLAVE_BASE64" ] || [ -z "$LLAVE_CLAVE" ]; then
+            echo "::error::Faltan los secretos VITALIA_LLAVE_BASE64 y VITALIA_LLAVE_CLAVE. Sigue el paso 2 del LEEME."
+            exit 1
+          fi
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Pruebas del núcleo
+        run: npm run pruebas
+
+      - name: Preparar el proyecto Android
+        env:
+          NUMERO_COMPILACION: ${{ github.run_number }}
+        run: npm run android:preparar
+
+      - name: Compilar
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Firmar el APK
+        env:
+          LLAVE_BASE64: ${{ secrets.VITALIA_LLAVE_BASE64 }}
+          LLAVE_CLAVE: ${{ secrets.VITALIA_LLAVE_CLAVE }}
+        run: |
+          echo "$LLAVE_BASE64" | base64 -d > llave.p12
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -p -f 4 android/app/build/outputs/apk/release/app-release-unsigned.apk alineado.apk
+          "$BT/apksigner" sign --ks llave.p12 --ks-type PKCS12 --ks-pass env:LLAVE_CLAVE --key-pass env:LLAVE_CLAVE --out vitalia.apk alineado.apk
+          "$BT/apksigner" verify vitalia.apk
+          rm -f llave.p12
+
+      - name: Publicar en Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(node -p "require('./package.json').version")
+          gh release create "v$V-${{ github.run_number }}" vitalia.apk \
+            --title "VITALIA $V (compilación ${{ github.run_number }})" \
+            --notes "APK para Android. Ábrelo desde el celular e instálalo encima de la versión anterior; tus datos se conservan." \
+            --latest
